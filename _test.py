@@ -295,6 +295,24 @@ w.context_menu.close()
 # Verify clicking on row body only focuses row without toggling tick, whereas clicking #0 toggles tick
 assert str(w.tree.column("#0", "anchor")) == "center"
 assert w._img_unchecked.width() == 17 and w._img_checked.width() == 17
+# Pixel-level regression test: #0 row checkboxes MUST align with #0 header checkbox (not flush left)
+w.deiconify(); w.update()
+dc_tree = ctypes.windll.user32.GetDC(w.tree.winfo_id())
+try:
+    def _tree_px(x, y):
+        c = ctypes.windll.gdi32.GetPixel(dc_tree, x, y)
+        return f"#{c & 0xff:02x}{(c >> 8) & 0xff:02x}{(c >> 16) & 0xff:02x}"
+    col0_w = w.tree.column("#0", "width")
+    b_chk0 = w.tree.bbox("0", "#0")
+    hdr_chk_xs = sorted({x for y in range(0, 32) for x in range(col0_w) if _tree_px(x, y) == "#94a3b8"})
+    row_chk_xs = sorted({x for y in range(b_chk0[1], b_chk0[1] + b_chk0[3]) for x in range(col0_w) if _tree_px(x, y) == "#94a3b8"})
+    assert hdr_chk_xs and row_chk_xs, f"Missing checkbox pixels: hdr={hdr_chk_xs}, row={row_chk_xs}"
+    assert (hdr_chk_xs[0], hdr_chk_xs[-1]) == (row_chk_xs[0], row_chk_xs[-1]), (
+        f"Checkbox misaligned! Header={hdr_chk_xs[0]}..{hdr_chk_xs[-1]}, Row={row_chk_xs[0]}..{row_chk_xs[-1]}"
+    )
+finally:
+    ctypes.windll.user32.ReleaseDC(w.tree.winfo_id(), dc_tree)
+w.withdraw()
 w._deselect_all()
 assert len(w.checked_rows) == 0
 row0_bbox = w.tree.bbox("0", "name")
@@ -1179,4 +1197,143 @@ finally:
 print("    Full app workflows (Search UI, Shift+Click, Space, Download Worker): OK")
 
 w.destroy()
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# [17] Verifying Session & Partial Download Persistence + Expired CDN URL Refresh...
+# ═══════════════════════════════════════════════════════════════════════════════
+print("[17] Verifying Session & Partial Download Persistence + Expired CDN URL Refresh...")
+import requests
+
+w1 = app.MainWindow()
+w1.withdraw()
+test_save_dir = w1.download_dir
+os.makedirs(test_save_dir, exist_ok=True)
+
+resume_bytes = b"SessionResume_Payload_Data_Chunk_" * 80
+split_at = 1000
+sha1_r = base64.b64encode(hashlib.sha1(resume_bytes).digest()).decode("ascii")
+sha256_r = base64.b64encode(hashlib.sha256(resume_bytes).digest()).decode("ascii")
+
+p_partial = PackageFile(
+    name="PartialApp_1.0_x64__abc.msix",
+    size=len(resume_bytes),
+    digest=sha1_r,
+    digest_sha256=sha256_r,
+    update_id="aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb",
+    revision="2",
+    download_url="https://expired.cdn.example.com/old.msix",
+    file_guid="guid-partial",
+)
+p_done = PackageFile(
+    name="CompletedDep_1.0_x64__abc.appx",
+    size=100,
+    digest="d",
+    digest_sha256="d256",
+    update_id="cccccccc-1111-2222-3333-dddddddddddd",
+    revision="1",
+    download_url="https://cdn.example.com/done.appx",
+    file_guid="guid-done",
+)
+p_info_s = ProductInfo(
+    product_id="9NBLGGH4NNS1",
+    title="Session Test App",
+    publisher="Contoso",
+    wu_category_id="wucat-1",
+)
+
+part_path = os.path.join(test_save_dir, f"{p_partial.name}.part")
+final_partial_path = os.path.join(test_save_dir, p_partial.name)
+final_done_path = os.path.join(test_save_dir, p_done.name)
+for fp in (part_path, final_partial_path, final_done_path):
+    if os.path.exists(fp):
+        os.remove(fp)
+
+Path(part_path).write_bytes(resume_bytes[:split_at])
+Path(final_done_path).write_bytes(b"DONE_FILE")
+
+w1.entry_query.delete(0, "end")
+w1.entry_query.insert(0, "9NBLGGH4NNS1")
+w1.combo_ring.current(1)
+w1._on_search_ok(p_info_s, [p_partial, p_done])
+w1._on_row_state(0, "downloading", sync=False)  # simulate interrupted download at close
+w1._on_row_state(1, "done", sync=False)
+w1._set_row_checked(0, True)
+w1.destroy()
+
+assert not i18n.CONFIG_PATH.with_suffix(".json.tmp").exists(), "Atomic save leftover .tmp!"
+assert i18n.load_config().get("session") is not None
+
+# Recreate MainWindow -> session must restore immediately with reconciled states
+w2 = app.MainWindow()
+w2.withdraw()
+try:
+    assert w2.entry_query.get() == "9NBLGGH4NNS1"
+    assert w2.combo_ring.current() == 1
+    assert w2.product_info is not None and w2.product_info.title == "Session Test App"
+    assert len(w2.packages) == 2
+    assert w2.checked_rows == {0}
+    assert w2.row_states[0] == ("cancelled",), f"Expected cancelled, got {w2.row_states[0]}"
+    assert w2.row_states[1] == ("done",)
+    assert w2._session_restored is True
+    assert w2._notice is not None and "resume" in w2._notice[1].lower()
+
+    # Now resume row 0 when saved URL returns 403 -> refresh_package_url resolves new URL -> 206 resume finishes
+    url_refresh_xml = (
+        f'<Envelope><Body><GetExtendedUpdateInfo2Response><GetExtendedUpdateInfo2Result>'
+        f'<FileLocations><FileLocation><FileDigest>{sha1_r}</FileDigest>'
+        f'<Url>https://fresh.cdn.example.com/new.msix</Url></FileLocation></FileLocations>'
+        f'</GetExtendedUpdateInfo2Result></GetExtendedUpdateInfo2Response></Body></Envelope>'
+    )
+
+    class _Mock403Resp(_MockResp):
+        def raise_for_status(self):
+            err = requests.exceptions.HTTPError("403 Forbidden")
+            err.response = self
+            raise err
+
+    range_seen = []
+    def mock_resumed_get(url, headers=None, stream=False, timeout=None):
+        if "expired.cdn" in url:
+            return _Mock403Resp(b"", 0, status_code=403)
+        req_range = (headers or {}).get("Range", "")
+        range_seen.append(req_range)
+        rem = resume_bytes[split_at:]
+        return _MockResp(rem, len(rem), status_code=206)
+
+    def mock_refresh_post(url, data=None, headers=None, timeout=None):
+        assert p_partial.update_id in (data or "")
+        return _MockResp(url_refresh_xml.encode("utf-8"), len(url_refresh_xml), status_code=200)
+
+    orig_get2, orig_post2 = w2.api.session.get, w2.api.session.post
+    try:
+        w2.api.session.get = mock_resumed_get
+        w2.api.session.post = mock_refresh_post
+        w2._start_download()
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 5.0:
+            w2._process_ui_queue()
+            w2.update()
+            if not w2._worker_active and not w2._downloading:
+                break
+            time.sleep(0.02)
+    finally:
+        w2.api.session.get = orig_get2
+        w2.api.session.post = orig_post2
+
+    assert range_seen == [f"bytes={split_at}-"], f"Expected Range resume from {split_at}, got {range_seen}"
+    assert w2.packages[0].download_url == "https://fresh.cdn.example.com/new.msix"
+    assert w2.row_states[0] == ("done",)
+    assert os.path.isfile(final_partial_path) and Path(final_partial_path).read_bytes() == resume_bytes
+    assert not os.path.exists(part_path)
+
+    # Clear list clears saved session completely
+    w2._clear_list()
+    assert "session" not in i18n.load_config()
+finally:
+    w2.destroy()
+    for fp in (part_path, final_partial_path, final_done_path):
+        if os.path.exists(fp):
+            os.remove(fp)
+
+print("    Session restore, .part reconciliation, expired CDN refresh & atomic JSON: OK")
 print("\n=== ALL OK: All automated test suites passed successfully! ===")

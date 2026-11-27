@@ -5,6 +5,7 @@ Application configuration and English string resources.
 """
 
 import json
+import os
 from pathlib import Path
 
 CONFIG_PATH = Path.home() / ".msstore_downloader.json"
@@ -27,6 +28,8 @@ STRINGS = {
     "files_ready": "{n} files ready",
     "files_ready_filtered": "{vis} of {n} files ready (Filtered by {arch})",
     "status_ready_select": "Search complete • Select packages below to download.",
+    "status_session_restored": "Previous session restored • Select packages below to download.",
+    "status_session_resumable": "Previous session restored • {n} interrupted/partial package(s) ready to resume.",
     "no_files_found": "No downloadable packages found for this ring.",
     "select_all": "Select all",
     "deselect_all": "Deselect",
@@ -106,6 +109,9 @@ def load_config() -> dict:
 
 def save_config(cfg: dict):
     try:
-        CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = CONFIG_PATH.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, CONFIG_PATH)
     except Exception:
         pass

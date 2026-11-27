@@ -455,27 +455,38 @@ class MSStoreAPI:
         ready_packages = []
         for pkg in packages:
             digest_map, urls = resolved_locations.get(pkg.update_id, ({}, []))
-            matched_url = ""
-
-            if pkg.digest and pkg.digest in digest_map:
-                matched_url = digest_map[pkg.digest]
-
-            if not matched_url and pkg.file_guid:
-                fg_lower = pkg.file_guid.lower()
-                for u in urls:
-                    if fg_lower in u.lower():
-                        matched_url = u
-                        break
-
-            if not matched_url and len(urls) == 1:
-                matched_url = urls[0]
-
+            matched_url = self._match_package_url(pkg, digest_map, urls)
             if matched_url:
                 pkg.download_url = matched_url
                 ready_packages.append(pkg)
 
         status("prog_done", n=len(ready_packages))
         return info, ready_packages
+
+    @staticmethod
+    def _match_package_url(
+        pkg: PackageFile, digest_map: dict[str, str], urls: list[str]
+    ) -> str:
+        """Match the exact CDN URL for a PackageFile from resolved update locations."""
+        if pkg.digest and pkg.digest in digest_map:
+            return digest_map[pkg.digest]
+        if pkg.file_guid:
+            fg_lower = pkg.file_guid.lower()
+            for u in urls:
+                if fg_lower in u.lower():
+                    return u
+        if len(urls) == 1:
+            return urls[0]
+        return ""
+
+    def refresh_package_url(self, pkg: PackageFile, ring: str = "Retail") -> str:
+        """Re-resolve a fresh CDN URL for a single PackageFile via UpdateID."""
+        if not pkg.update_id:
+            return ""
+        digest_map, urls = self._get_download_locations_for_update(
+            pkg.update_id, pkg.revision, ring
+        )
+        return self._match_package_url(pkg, digest_map, urls)
 
     # ───────────────────────────────────────────────────────────────────────
     # Download (HTTP Range Resume + Atomic .part + SHA-256 / SHA-1)

@@ -451,6 +451,7 @@ class MainWindow(tk.Tk):
         self._progress_text = ""
         self._notice: Optional[tuple] = None  # (kind, text)
         self._notice_reason = ""              # "warn_missing" | "warn_nosel" | "copied" | ...
+        self._session_restored = False
         self._worker_active = False
         self._extracting_count = 0
         self._downloading = False
@@ -461,6 +462,7 @@ class MainWindow(tk.Tk):
 
         self._init_styles()
         self._build_ui()
+        self._restore_session()
         self._render_info()
 
         # Lock dynamic minsize so top & bottom stay fixed and only table resizes
@@ -479,7 +481,7 @@ class MainWindow(tk.Tk):
             self.deiconify()
         self._set_app_icon()
         self.entry_query.focus_set()
-        self.after(50, self.entry_query.focus_set)
+        self._focus_after_id: Optional[str] = self.after(50, self.entry_query.focus_set)
 
     def _process_ui_queue(self):
         """Thread-safe UI queue processor executing on the Tkinter main thread."""
@@ -519,15 +521,18 @@ class MainWindow(tk.Tk):
                     self._ui_poll_id = None
 
     def destroy(self):
-        """Cleanly cancel background work, timers, and HTTP sessions before tearing down Tk."""
+        """Persist session and cleanly cancel background work, timers, and HTTP sessions."""
+        self._save_session()
         self._closing = True
         self._cancel_event.set()
-        if self._ui_poll_id is not None:
-            try:
-                self.after_cancel(self._ui_poll_id)
-            except tk.TclError:
-                pass
-            self._ui_poll_id = None
+        for aid_attr in ("_ui_poll_id", "_focus_after_id"):
+            aid = getattr(self, aid_attr, None)
+            if aid is not None:
+                try:
+                    self.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                setattr(self, aid_attr, None)
         for menu_attr in ("context_menu", "dropdown_menu"):
             menu = getattr(self, menu_attr, None)
             if menu is not None:
@@ -671,7 +676,10 @@ class MainWindow(tk.Tk):
 
         # Remove clam's dark 3D inner Treeview.field border so table_frame's 1px C_BORDER shines cleanly
         style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
-        # Center Treeitem.image horizontally & vertically inside column #0
+        # Center Treeitem.image horizontally inside column #0 via Treeitem.padding.
+        # Note: Do NOT set `padding=0` on the "Treeview" style itself, as Tk's C
+        # implementation reads -padding from "Treeview" before "Treeview.Item" and
+        # would clamp row checkboxes flush left.
         style.layout(
             "Treeview.Item",
             [
@@ -686,7 +694,7 @@ class MainWindow(tk.Tk):
                 )
             ],
         )
-        style.configure("Treeview.Item", padding=(0, 0, 0, 0))
+        style.configure("Treeview.Item", padding=(12, 0, 0, 0))
         style.configure(
             "Treeview",
             background=C_TABLE_BG,
@@ -698,7 +706,6 @@ class MainWindow(tk.Tk):
             rowheight=36,
             font=("Segoe UI", 11),
             indent=0,
-            padding=0,
             borderwidth=0,
             relief="flat",
         )
@@ -1324,7 +1331,11 @@ class MainWindow(tk.Tk):
             elif self._info_state == "connecting":
                 status_line = self._progress_text or tr("info_init")
             elif self._info_state == "result" and self.product_info:
-                status_line = tr("status_ready_select")
+                status_line = (
+                    tr("status_session_restored")
+                    if self._session_restored
+                    else tr("status_ready_select")
+                )
             else:
                 status_line = ""
             self.lbl_app_meta.config(text=status_line)
@@ -1436,6 +1447,7 @@ class MainWindow(tk.Tk):
         self.checked_rows.clear()
         self._last_clicked_row = None
         self._context_row = None
+        self._session_restored = False
         self._info_state = "result"
         self._notice = None
         self._notice_reason = ""
@@ -1444,6 +1456,7 @@ class MainWindow(tk.Tk):
             self._notice_reason = "no_files"
         self._apply_arch_filter()
         self._render_info()
+        self._save_session()
 
     def _on_search_error(self, message: str):
         self._worker_active = False
@@ -1461,8 +1474,19 @@ class MainWindow(tk.Tk):
             self._sync_pending = True
             self.after_idle(self._run_scheduled_sync_status_cells)
 
+    def _sync_checkbox_alignment(self):
+        """Keep #0 row checkbox horizontally aligned with the centered #0 header checkbox."""
+        col0_w = int(self.tree.column("#0", "width") or 42)
+        pad_left = max(0, (col0_w - self._img_unchecked.width()) // 2)
+        style = ttk.Style(self)
+        cur = str(style.configure("Treeview.Item", "padding") or "")
+        target = f"{pad_left} 0 0 0"
+        if cur != target:
+            style.configure("Treeview.Item", padding=(pad_left, 0, 0, 0))
+
     def _run_scheduled_sync_status_cells(self):
         self._sync_pending = False
+        self._sync_checkbox_alignment()
         self._sync_status_cells()
         self._sync_empty_state()
 
@@ -1742,6 +1766,7 @@ class MainWindow(tk.Tk):
         if update_ui:
             self._sync_header_checkbox()
             self._update_summary()
+            self._save_session()
 
     def _toggle_row_checked(self, row: int):
         self._set_row_checked(row, row not in self.checked_rows)
@@ -1778,6 +1803,7 @@ class MainWindow(tk.Tk):
                         self._set_row_checked(vr, new_state, update_ui=False)
                     self._sync_header_checkbox()
                     self._update_summary()
+                    self._save_session()
                 else:
                     self._set_row_checked(r, new_state)
             else:
@@ -1846,6 +1872,7 @@ class MainWindow(tk.Tk):
             self._sync_header_checkbox()
             self._update_summary()
             self._sync_status_cells()
+            self._save_session()
 
     def _deselect_all(self):
         all_items = self.tree.get_children()
@@ -1857,6 +1884,7 @@ class MainWindow(tk.Tk):
         self._sync_header_checkbox()
         self._update_summary()
         self._sync_status_cells()
+        self._save_session()
 
     def _apply_arch_filter(self):
         arch_idx = self.combo_arch.current()
@@ -1906,6 +1934,7 @@ class MainWindow(tk.Tk):
         self._update_summary()
         self._sync_status_cells()
         self._sync_empty_state()
+        self._save_session()
 
     # ───────────────────────────────────────────────────────────────
     # Right-Click Context Menu
@@ -2178,11 +2207,14 @@ class MainWindow(tk.Tk):
         self._bump_ui_poll()
         self._cancel_event.clear()
         self._set_controls_busy(True, download_text=tr("downloading"), lock_dir=True)
+        ring_idx = max(0, self.combo_ring.current())
+        dl_ring = ["Retail", "Release Preview", "Insider Slow", "Insider Fast"][ring_idx]
 
         # Immediately mark all selected files as Waiting in queue
         for r, _, _ in tasks:
             self._on_row_state(r, "waiting", sync=False)
         self._sync_status_cells()
+        self._save_session()
 
         total_tasks = len(tasks)
         self._notify(
@@ -2190,6 +2222,41 @@ class MainWindow(tk.Tk):
             self._format_dl_start_msg(1, total_tasks, tasks[0][1], tasks[0][2]),
             reason="downloading",
         )
+
+        def _download_pkg_with_refresh(pkg, save_path, on_progress):
+            if not pkg.download_url and pkg.update_id:
+                fresh = self.api.refresh_package_url(pkg, ring=dl_ring)
+                if fresh:
+                    pkg.download_url = fresh
+                    self._run_on_ui(self._save_session)
+            try:
+                self.api.download_file(
+                    pkg.download_url,
+                    save_path,
+                    on_progress=on_progress,
+                    cancel_check=self._cancel_event.is_set,
+                    expected_size=pkg.size,
+                    expected_digest=pkg.digest,
+                    expected_digest_sha256=getattr(pkg, "digest_sha256", ""),
+                )
+            except Exception as exc:
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                if status_code in (401, 403, 404, 410) and pkg.update_id:
+                    fresh = self.api.refresh_package_url(pkg, ring=dl_ring)
+                    if fresh and fresh != pkg.download_url:
+                        pkg.download_url = fresh
+                        self._run_on_ui(self._save_session)
+                        self.api.download_file(
+                            fresh,
+                            save_path,
+                            on_progress=on_progress,
+                            cancel_check=self._cancel_event.is_set,
+                            expected_size=pkg.size,
+                            expected_digest=pkg.digest,
+                            expected_digest_sha256=getattr(pkg, "digest_sha256", ""),
+                        )
+                        return
+                raise
 
         def worker():
             ok = fail = 0
@@ -2226,15 +2293,7 @@ class MainWindow(tk.Tk):
                         )
 
                 try:
-                    self.api.download_file(
-                        pkg.download_url,
-                        save_path,
-                        on_progress=on_progress,
-                        cancel_check=self._cancel_event.is_set,
-                        expected_size=pkg.size,
-                        expected_digest=pkg.digest,
-                        expected_digest_sha256=getattr(pkg, "digest_sha256", ""),
-                    )
+                    _download_pkg_with_refresh(pkg, save_path, on_progress)
                     self._run_on_ui(self._on_row_state, row, "done")
                     ok += 1
                 except DownloadCancelledError:
@@ -2290,6 +2349,8 @@ class MainWindow(tk.Tk):
     def _on_row_state(self, row: int, state: str, sync: bool = True):
         self.row_states[row] = (state,)
         self._render_row_status(row, sync=sync)
+        if state in ("done", "error") and sync:
+            self._save_session()
 
     def _on_download_done(self, ok: int, fail: int, cancelled: bool = False):
         self._worker_active = False
@@ -2297,8 +2358,7 @@ class MainWindow(tk.Tk):
         self._set_controls_busy(False)
         if cancelled:
             self._notify("warning", tr("msg_dl_cancelled", ok=ok), reason="dl_cancelled")
-            return
-        if fail and ok == 0:
+        elif fail and ok == 0:
             msg = tr("err_dl_all_failed", fail=fail)
             self._notify("error", msg, reason="dl_error")
         elif fail:
@@ -2307,6 +2367,161 @@ class MainWindow(tk.Tk):
         else:
             msg = tr("ok_dl_content", ok=ok, folder=self.download_dir).replace("\n", " ")
             self._notify("success", msg, reason="dl_ok")
+        self._save_session()
+
+    # ───────────────────────────────────────────────────────────────
+    # Session & Partial Download Persistence (JSON)
+    # ───────────────────────────────────────────────────────────────
+    def _save_session(self):
+        """Persist current search session and package states to JSON config."""
+        if getattr(self, "_restoring", False) or getattr(self, "_closing", False):
+            return
+        if not hasattr(self, "entry_query") or not self.winfo_exists():
+            return
+
+        query = self.entry_query.get().strip()
+        if not self.packages and self.product_info is None and not query:
+            if "session" in self.cfg:
+                self.cfg.pop("session", None)
+                save_config(self.cfg)
+            return
+
+        norm_states = []
+        for st in self.row_states:
+            key = st[0] if st else "ready"
+            if key in ("downloading", "waiting"):
+                key = "cancelled"
+            norm_states.append(key)
+
+        info_dict = None
+        if self.product_info is not None:
+            info_dict = {
+                "product_id": self.product_info.product_id,
+                "title": self.product_info.title,
+                "publisher": self.product_info.publisher,
+                "wu_category_id": self.product_info.wu_category_id,
+            }
+
+        pkgs_list = [
+            {
+                "name": p.name,
+                "size": p.size,
+                "digest": p.digest,
+                "digest_sha256": p.digest_sha256,
+                "update_id": p.update_id,
+                "revision": p.revision,
+                "download_url": p.download_url,
+                "file_guid": p.file_guid,
+            }
+            for p in self.packages
+        ]
+
+        self.cfg["session"] = {
+            "query": query,
+            "ring_idx": max(0, self.combo_ring.current()),
+            "arch_idx": max(0, self.combo_arch.current()),
+            "product_info": info_dict,
+            "packages": pkgs_list,
+            "checked_rows": sorted(r for r in self.checked_rows if 0 <= r < len(self.packages)),
+            "row_states": norm_states,
+        }
+        save_config(self.cfg)
+
+    def _restore_session(self):
+        """Restore saved session and reconcile interrupted/partial .part downloads on startup."""
+        session = self.cfg.get("session")
+        if not isinstance(session, dict):
+            return
+
+        self._restoring = True
+        try:
+            query = str(session.get("query") or "")
+            if query:
+                self.entry_query.delete(0, "end")
+                self.entry_query.insert(0, query)
+
+            ring_idx = int(session.get("ring_idx") or 0)
+            if 0 <= ring_idx < len(RING_OPTIONS):
+                self.combo_ring.current(ring_idx)
+
+            raw_info = session.get("product_info")
+            raw_pkgs = session.get("packages") or []
+            if not isinstance(raw_pkgs, list) or not raw_pkgs:
+                return
+
+            if isinstance(raw_info, dict) and raw_info.get("product_id"):
+                self.product_info = ProductInfo(
+                    product_id=str(raw_info.get("product_id", "")),
+                    title=str(raw_info.get("title", "Unknown")),
+                    publisher=str(raw_info.get("publisher", "")),
+                    wu_category_id=str(raw_info.get("wu_category_id", "")),
+                )
+
+            restored_pkgs = []
+            for item in raw_pkgs:
+                if not isinstance(item, dict) or not item.get("name"):
+                    continue
+                restored_pkgs.append(
+                    PackageFile(
+                        name=str(item.get("name", "")),
+                        size=int(item.get("size") or 0),
+                        digest=str(item.get("digest") or ""),
+                        digest_sha256=str(item.get("digest_sha256") or ""),
+                        update_id=str(item.get("update_id") or ""),
+                        revision=str(item.get("revision") or "1"),
+                        download_url=str(item.get("download_url") or ""),
+                        file_guid=str(item.get("file_guid") or ""),
+                    )
+                )
+            if not restored_pkgs:
+                self.product_info = None
+                return
+
+            self.packages = restored_pkgs
+            saved_states = session.get("row_states") or []
+            valid_states = {"ready", "waiting", "downloading", "done", "error", "cancelled"}
+            resumable_count = 0
+            reconciled_states = []
+            for r in range(len(self.packages)):
+                raw_st = saved_states[r] if r < len(saved_states) else "ready"
+                st = raw_st if raw_st in valid_states else "ready"
+                save_path = self._get_package_save_path(r)
+                part_path = f"{save_path}.part"
+                has_part = os.path.isfile(part_path) and os.path.getsize(part_path) > 0
+                has_final = os.path.isfile(save_path)
+
+                if st in ("downloading", "waiting"):
+                    st = "cancelled"
+                elif st == "done" and not has_final:
+                    st = "cancelled" if has_part else "ready"
+                elif st == "ready" and has_part:
+                    st = "cancelled"
+
+                if st == "cancelled" or has_part:
+                    resumable_count += 1
+                reconciled_states.append((st,))
+
+            self.row_states = reconciled_states
+            self.checked_rows = {
+                int(r)
+                for r in (session.get("checked_rows") or [])
+                if isinstance(r, int) and 0 <= r < len(self.packages)
+            }
+            arch_idx = int(session.get("arch_idx") or 0)
+            if 0 <= arch_idx <= len(ARCH_FILTERS):
+                self.combo_arch.current(arch_idx)
+
+            self._session_restored = True
+            self._info_state = "result"
+            self._apply_arch_filter()
+            if resumable_count > 0:
+                self._notify(
+                    "info",
+                    tr("status_session_resumable", n=resumable_count),
+                    reason="session_restored",
+                )
+        finally:
+            self._restoring = False
 
     # ───────────────────────────────────────────────────────────────
     # Folder Actions
@@ -2377,6 +2592,7 @@ class MainWindow(tk.Tk):
         if self._worker_active:
             return
         self.product_info = None
+        self._session_restored = False
         self._reset_table_data()
         self.combo_arch.current(0)
         self._info_state = "idle"
@@ -2385,6 +2601,8 @@ class MainWindow(tk.Tk):
         self._notice = None
         self._notice_reason = ""
         self._render_info()
+        self.cfg.pop("session", None)
+        save_config(self.cfg)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
