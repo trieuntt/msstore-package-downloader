@@ -13,7 +13,7 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import filedialog, font as tkfont, ttk
 from typing import Optional
 
 from i18n import load_config, save_config, tr
@@ -37,9 +37,11 @@ C_BG_CARD = "#ffffff"          # Pure white card
 C_TEXT_PRIMARY = "#0f172a"     # Slate 900 (17.8:1 AAA contrast on white)
 C_TEXT_SECONDARY = "#334155"   # Slate 700 (9.3:1 AAA contrast on white)
 C_BORDER = "#b8c4d4"           # Crisp Slate outline (1.77:1 vs white, 1.57:1 vs window)
+C_BORDER_HOVER = "#94a3b8"     # Darker Slate hover outline (matches dropdown hover)
 C_BORDER_FOCUS = "#0ea5e9"     # Clear Sky 500 focus outline (2.77:1 vs white)
 C_TABLE_BG = "#ffffff"
 C_TABLE_ROW_ALT = "#f3f6fa"    # Distinct yet gentle alternating row background
+C_TABLE_ROW_HOVER = "#e8f2fe"  # Subtle Sky hover tint on table rows
 C_TABLE_FG = "#0f172a"
 C_TABLE_HEADING_BG = "#e2e8f0" # Slate 200 header (clear separation from table rows)
 C_TABLE_HEADING_FG = "#1e293b" # Slate 800 header text (11.5:1 AAA contrast)
@@ -47,11 +49,14 @@ C_TABLE_SEL_BG = "#cbeafe"     # Rich Sky selection highlight (clearly visible o
 C_TABLE_SEL_FG = "#0c4a6e"     # Deep Sky 900 selection text (8.0:1 AAA contrast)
 C_BTN_NORMAL_BG = "#d8e2ee"    # Tactile secondary button background
 C_BTN_NORMAL_FG = "#0f172a"
-C_BTN_NORMAL_ACTIVE = "#c3d0e0"
+C_BTN_NORMAL_HOVER = "#cad6e6" # Secondary button hover
+C_BTN_NORMAL_ACTIVE = "#b8c7da"
+C_BTN_DISABLED_FG = "#64748b"  # Slate 500 legible disabled label on C_BTN_NORMAL_BG
 C_SUMMARY = "#0369a1"
 C_ACCENT = "#0284c7"           # Sky 600 primary button accent
 C_ACCENT_HOVER = "#0369a1"     # Sky 700 hover
-C_ACCENT_DISABLED_BG = "#6dbbe3"  # Faded sky blue when disabled
+C_ACCENT_ACTIVE = "#075985"    # Sky 800 pressed
+C_ACCENT_DISABLED_BG = "#5c9ec7"  # Muted sky blue when disabled (clearer white-text contrast)
 C_ACCENT_DISABLED_FG = "#ffffff"  # Keep white text when disabled
 C_NOTICE_SUCCESS = "#15803d"   # Green 700 (5.0:1 AA contrast on white)
 C_NOTICE_WARNING = "#b45309"   # Amber 700 (5.0:1 AA contrast on white)
@@ -85,7 +90,7 @@ ARCH_FILTERS = ["x64", "x86", "ARM64", "ARM", "Neutral"]
 class SelectableLabel(tk.Entry):
     """A borderless, readonly Entry styled as a Label that allows mouse selection & copy."""
 
-    def __init__(self, master, font=None, fg=None, bg=None, **kwargs):
+    def __init__(self, master, font=None, fg=None, bg=None, takefocus=0, **kwargs):
         super().__init__(
             master,
             font=font,
@@ -97,19 +102,24 @@ class SelectableLabel(tk.Entry):
             relief="flat",
             bd=0,
             highlightthickness=0,
+            takefocus=takefocus,
             cursor="xterm",
             **kwargs,
         )
         self.config(state="readonly")
 
     def set_text(self, text: str, fg: Optional[str] = None):
-        self.config(state="normal")
+        cur_fg = super().cget("fg")
+        fg_changed = fg is not None and fg != cur_fg
+        if text == self.get() and not fg_changed:
+            return
+        super().config(state="normal")
         self.delete(0, "end")
         self.insert(0, text)
         self.xview_moveto(0)
-        if fg:
+        if fg_changed:
             super().config(fg=fg)
-        self.config(state="readonly")
+        super().config(state="readonly")
 
     def cget(self, key):
         if key == "text":
@@ -118,7 +128,7 @@ class SelectableLabel(tk.Entry):
 
     def config(self, **kwargs):
         if "text" in kwargs:
-            self.set_text(kwargs.pop("text"), fg=kwargs.get("fg"))
+            self.set_text(kwargs.pop("text"), fg=kwargs.pop("fg", None))
         if kwargs:
             super().config(**kwargs)
 
@@ -150,6 +160,8 @@ class FlatContextMenu(tk.Toplevel):
         self.container = tk.Frame(self, bg=C_BG_CARD, padx=4, pady=4)
         self.container.pack(fill="both", expand=True)
         self._items: list = []
+        self._cmd_entries: list = []  # (idx_in_items, label, command, base_bg, base_fg)
+        self._active_idx: Optional[int] = None
         self._active_combo: Optional[ttk.Combobox] = None
 
         def _on_escape(e):
@@ -162,6 +174,12 @@ class FlatContextMenu(tk.Toplevel):
                     pass
 
         self.bind("<Escape>", _on_escape)
+        self.bind("<Up>", lambda e: self._step_active(-1))
+        self.bind("<Down>", lambda e: self._step_active(1))
+        self.bind("<Home>", lambda e: self._jump_active(first=True))
+        self.bind("<End>", lambda e: self._jump_active(first=False))
+        self.bind("<Return>", self._activate_current)
+        self.bind("<space>", self._activate_current)
         self.bind("<FocusOut>", self._on_focus_out)
         master.bind("<Button-1>", self._on_master_click, add="+")
         master.bind("<Configure>", lambda e: self.close(), add="+")
@@ -217,6 +235,45 @@ class FlatContextMenu(tk.Toplevel):
         for child in self.container.winfo_children():
             child.destroy()
         self._items.clear()
+        self._cmd_entries.clear()
+        self._active_idx = None
+
+    def _highlight_cmd(self, cmd_pos: Optional[int]):
+        if self._active_idx is not None and 0 <= self._active_idx < len(self._cmd_entries):
+            prev_lbl, _, prev_bg, prev_fg = self._cmd_entries[self._active_idx]
+            if prev_lbl.winfo_exists():
+                prev_lbl.config(bg=prev_bg, fg=prev_fg)
+        self._active_idx = cmd_pos
+        if cmd_pos is not None and 0 <= cmd_pos < len(self._cmd_entries):
+            lbl, _, _, _ = self._cmd_entries[cmd_pos]
+            if lbl.winfo_exists():
+                lbl.config(bg=C_TABLE_SEL_BG, fg=C_TABLE_SEL_FG)
+
+    def _step_active(self, delta: int):
+        if not self._cmd_entries:
+            return "break"
+        if self._active_idx is None:
+            nxt = 0 if delta > 0 else len(self._cmd_entries) - 1
+        else:
+            nxt = (self._active_idx + delta) % len(self._cmd_entries)
+        self._highlight_cmd(nxt)
+        return "break"
+
+    def _jump_active(self, first: bool):
+        if self._cmd_entries:
+            self._highlight_cmd(0 if first else len(self._cmd_entries) - 1)
+        return "break"
+
+    def _invoke_cmd(self, cmd):
+        self.close()
+        if cmd:
+            self.master.after(1, cmd)
+
+    def _activate_current(self, event=None):
+        if self._active_idx is not None and 0 <= self._active_idx < len(self._cmd_entries):
+            _, cmd, _, _ = self._cmd_entries[self._active_idx]
+            self._invoke_cmd(cmd)
+        return "break"
 
     def index(self, idx):
         if idx == "end":
@@ -240,7 +297,7 @@ class FlatContextMenu(tk.Toplevel):
         base_fg = (
             C_TABLE_SEL_FG
             if (enabled and selected)
-            else (C_TEXT_PRIMARY if enabled else "#94a3b8")
+            else (C_TEXT_PRIMARY if enabled else C_BTN_DISABLED_FG)
         )
         font_spec = ("Segoe UI", 10, "bold") if (enabled and selected) else ("Segoe UI", 10)
         lbl = tk.Label(
@@ -257,21 +314,14 @@ class FlatContextMenu(tk.Toplevel):
         lbl.pack(fill="x")
 
         if enabled:
-            def on_enter(e, w=lbl):
-                w.config(bg=C_TABLE_SEL_BG, fg=C_TABLE_SEL_FG)
+            cmd_pos = len(self._cmd_entries)
+            self._cmd_entries.append((lbl, command, base_bg, base_fg))
+            if selected and self._active_idx is None:
+                self._active_idx = cmd_pos
 
-            def on_leave(e, w=lbl, bg=base_bg, fg=base_fg):
-                w.config(bg=bg, fg=fg)
-
-            def on_click(e, cmd=command):
-                self.close()
-                if cmd:
-                    self.master.after(1, cmd)
-                return "break"
-
-            lbl.bind("<Enter>", on_enter)
-            lbl.bind("<Leave>", on_leave)
-            lbl.bind("<ButtonRelease-1>", on_click)
+            lbl.bind("<Enter>", lambda e, p=cmd_pos: self._highlight_cmd(p))
+            lbl.bind("<Leave>", lambda e, p=cmd_pos: self._highlight_cmd(None) if self._active_idx == p else None)
+            lbl.bind("<ButtonRelease-1>", lambda e, cmd=command: (self._invoke_cmd(cmd), "break")[1])
 
         self._items.append(("command", lbl))
 
@@ -309,18 +359,17 @@ class FlatContextMenu(tk.Toplevel):
         combo.update_idletasks()
         x = combo.winfo_rootx()
         y = combo.winfo_rooty() + combo.winfo_height() + 2
-        self.tk_popup(x, y, min_width=combo.winfo_width(), match_width=True)
+        self.tk_popup(x, y, min_width=combo.winfo_width())
 
     def tk_popup(
         self,
         x: int,
         y: int,
         min_width: int = 210,
-        match_width: bool = False,
     ):
         self.update_idletasks()
         content_w = self.container.winfo_reqwidth() + 2
-        req_w = max(min_width, content_w) if not match_width else max(min_width, content_w)
+        req_w = max(min_width, content_w)
         req_h = self.container.winfo_reqheight() + 2
         scr_w = self.winfo_screenwidth()
         scr_h = self.winfo_screenheight()
@@ -386,7 +435,14 @@ class MainWindow(tk.Tk):
         self.checked_rows: set[int] = set()
         self._last_clicked_row: Optional[int] = None
         self._context_row: Optional[int] = None
+        self._hovered_row_iid: Optional[str] = None
+        self._row_base_tags: dict[str, str] = {}
+        self._input_hovered = False
         self._status_cells: dict[str, tk.Label] = {}
+        self._status_cell_cache: dict[str, tuple] = {}
+        self._sync_pending = False
+        self._hover_sync_pending = False
+        self._closing = False
 
         self._create_checkbox_images()
 
@@ -396,9 +452,11 @@ class MainWindow(tk.Tk):
         self._notice: Optional[tuple] = None  # (kind, text)
         self._notice_reason = ""              # "warn_missing" | "warn_nosel" | "copied" | ...
         self._worker_active = False
+        self._extracting_count = 0
         self._downloading = False
         self._cancel_event = threading.Event()
         self._ui_queue = queue.Queue()
+        self._ui_poll_id: Optional[str] = None
         self._process_ui_queue()
 
         self._init_styles()
@@ -425,30 +483,82 @@ class MainWindow(tk.Tk):
 
     def _process_ui_queue(self):
         """Thread-safe UI queue processor executing on the Tkinter main thread."""
+        if self._ui_poll_id is not None:
+            try:
+                self.after_cancel(self._ui_poll_id)
+            except tk.TclError:
+                pass
+            self._ui_poll_id = None
+        if self._closing:
+            return
+
+        had_items = False
         try:
             while True:
-                fn = self._ui_queue.get_nowait()
+                item = self._ui_queue.get_nowait()
+                had_items = True
                 try:
-                    fn()
-                except Exception:
-                    pass
+                    if isinstance(item, tuple):
+                        fn, args, kwargs = item
+                        fn(*args, **kwargs)
+                    else:
+                        item()
+                except tk.TclError:
+                    if self._closing:
+                        return
+                    raise
         except queue.Empty:
             pass
+        finally:
+            if not self._closing:
+                try:
+                    active = had_items or self._worker_active or self._extracting_count > 0
+                    delay = 25 if active else 150
+                    self._ui_poll_id = self.after(delay, self._process_ui_queue)
+                except tk.TclError:
+                    self._ui_poll_id = None
+
+    def destroy(self):
+        """Cleanly cancel background work, timers, and HTTP sessions before tearing down Tk."""
+        self._closing = True
+        self._cancel_event.set()
+        if self._ui_poll_id is not None:
+            try:
+                self.after_cancel(self._ui_poll_id)
+            except tk.TclError:
+                pass
+            self._ui_poll_id = None
+        for menu_attr in ("context_menu", "dropdown_menu"):
+            menu = getattr(self, menu_attr, None)
+            if menu is not None:
+                try:
+                    menu.close()
+                except tk.TclError:
+                    pass
+        try:
+            self.api.close()
         except Exception:
             pass
-        finally:
+        super().destroy()
+
+    def _bump_ui_poll(self):
+        """Shorten UI queue polling interval immediately when a background task starts."""
+        if self._closing:
+            return
+        if self._ui_poll_id is not None:
             try:
-                self.after(30, self._process_ui_queue)
-            except Exception:
+                self.after_cancel(self._ui_poll_id)
+            except tk.TclError:
                 pass
+        try:
+            self._ui_poll_id = self.after(20, self._process_ui_queue)
+        except tk.TclError:
+            self._ui_poll_id = None
 
     def _run_on_ui(self, fn, *args, **kwargs):
         """Dispatch a function call to execute safely on the main GUI thread."""
-        self._ui_queue.put(lambda: fn(*args, **kwargs))
-        try:
-            self.after(0, self._process_ui_queue)
-        except Exception:
-            pass
+        if not self._closing:
+            self._ui_queue.put((fn, args, kwargs))
 
     def _set_app_icon(self):
         """Set native multi-resolution Windows icon directly from .ico via Win32 API."""
@@ -532,7 +642,7 @@ class MainWindow(tk.Tk):
             return img
 
         self._img_combo_border = _make_border(C_BORDER)
-        self._img_combo_border_hover = _make_border("#94a3b8")
+        self._img_combo_border_hover = _make_border(C_BORDER_HOVER)
         self._img_combo_border_focus = _make_border(C_BORDER_FOCUS)
 
         # Modern flat Chevron (⌄) icons for TCombobox (normal: Slate 600, active/focus: Sky 600)
@@ -766,6 +876,51 @@ class MainWindow(tk.Tk):
     # ───────────────────────────────────────────────────────────────
     # UI Layout Construction
     # ───────────────────────────────────────────────────────────────
+    @staticmethod
+    def _make_button(
+        parent,
+        text: str,
+        command,
+        accent: bool = False,
+        font=("Segoe UI", 10, "bold"),
+        padx: int = 14,
+        pady: int = 6,
+    ) -> tk.Button:
+        normal_bg = C_ACCENT if accent else C_BTN_NORMAL_BG
+        hover_bg = C_ACCENT_HOVER if accent else C_BTN_NORMAL_HOVER
+        active_bg = C_ACCENT_ACTIVE if accent else C_BTN_NORMAL_ACTIVE
+        btn = tk.Button(
+            parent,
+            text=text,
+            font=font,
+            bg=normal_bg,
+            fg="#ffffff" if accent else C_BTN_NORMAL_FG,
+            activebackground=active_bg,
+            activeforeground="#ffffff" if accent else C_BTN_NORMAL_FG,
+            disabledforeground=C_ACCENT_DISABLED_FG if accent else C_BTN_DISABLED_FG,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=C_BG_WINDOW,
+            highlightcolor=C_BORDER_FOCUS,
+            padx=padx,
+            pady=pady,
+            cursor="hand2",
+            command=command,
+        )
+
+        def _on_enter(event):
+            if str(btn.cget("state")) == "normal":
+                btn.config(bg=hover_bg)
+
+        def _on_leave(event):
+            if str(btn.cget("state")) == "normal":
+                btn.config(bg=normal_bg)
+
+        btn.bind("<Enter>", _on_enter, add="+")
+        btn.bind("<Leave>", _on_leave, add="+")
+        return btn
+
     def _build_ui(self):
         self.root_frame = tk.Frame(self, bg=C_BG_WINDOW, padx=24, pady=16)
         self.root_frame.pack(fill="both", expand=True)
@@ -808,7 +963,7 @@ class MainWindow(tk.Tk):
             highlightcolor=C_BORDER_FOCUS,
             highlightthickness=1,
             padx=10,
-            pady=3,
+            pady=2,
         )
         self.search_input_card.pack(side="left", fill="x", expand=True, padx=(0, 10))
 
@@ -825,17 +980,13 @@ class MainWindow(tk.Tk):
         self.entry_query.pack(fill="both", expand=True, ipady=4)
         self.entry_query.bind("<Return>", lambda e: self._start_search())
         self.entry_query.bind("<KeyRelease>", self._on_query_key_release)
-        self.entry_query.bind(
-            "<FocusIn>",
-            lambda e: self.search_input_card.config(highlightbackground=C_BORDER_FOCUS),
-            add="+",
-        )
-        self.entry_query.bind(
-            "<FocusOut>",
-            lambda e: self.search_input_card.config(highlightbackground=C_BORDER),
-            add="+",
-        )
+        self.entry_query.bind("<FocusIn>", self._update_input_border, add="+")
+        self.entry_query.bind("<FocusOut>", self._update_input_border, add="+")
+        self.entry_query.bind("<Enter>", self._on_input_enter, add="+")
+        self.entry_query.bind("<Leave>", self._on_input_leave, add="+")
         self.search_input_card.bind("<Button-1>", lambda e: self.entry_query.focus_set())
+        self.search_input_card.bind("<Enter>", self._on_input_enter, add="+")
+        self.search_input_card.bind("<Leave>", self._on_input_leave, add="+")
 
         # Ring Selector Dropdown
         self.ring_var = tk.StringVar(value=RING_OPTIONS[0])
@@ -848,24 +999,11 @@ class MainWindow(tk.Tk):
             font=("Segoe UI", 11),
         )
         self.combo_ring.current(0)
-        self.combo_ring.pack(side="left", padx=(0, 10), ipady=4)
+        self.combo_ring.pack(side="left", padx=(0, 10), ipady=3)
 
         # Search Action Button
-        self.btn_search = tk.Button(
-            self.search_row,
-            text=tr("search"),
-            font=("Segoe UI", 10, "bold"),
-            bg=C_ACCENT,
-            fg="#ffffff",
-            activebackground=C_ACCENT_HOVER,
-            activeforeground="#ffffff",
-            disabledforeground=C_ACCENT_DISABLED_FG,
-            relief="flat",
-            bd=0,
-            padx=20,
-            pady=7,
-            cursor="hand2",
-            command=self._start_search,
+        self.btn_search = self._make_button(
+            self.search_row, tr("search"), self._start_search, accent=True, padx=20, pady=6
         )
         self.btn_search.pack(side="left")
 
@@ -882,37 +1020,13 @@ class MainWindow(tk.Tk):
         self.toolbar = tk.Frame(self.root_frame, bg=C_BG_WINDOW)
         self.toolbar.pack(fill="x", pady=(0, 8))
 
-        self.btn_all = tk.Button(
-            self.toolbar,
-            text=tr("select_all"),
-            font=("Segoe UI", 10, "bold"),
-            bg=C_BTN_NORMAL_BG,
-            fg=C_BTN_NORMAL_FG,
-            activebackground=C_BTN_NORMAL_ACTIVE,
-            disabledforeground="#94a3b8",
-            relief="flat",
-            bd=0,
-            padx=14,
-            pady=6,
-            cursor="hand2",
-            command=self._select_all,
+        self.btn_all = self._make_button(
+            self.toolbar, tr("select_all"), self._select_all, padx=14, pady=6
         )
         self.btn_all.pack(side="left", padx=(0, 6))
 
-        self.btn_none = tk.Button(
-            self.toolbar,
-            text=tr("deselect_all"),
-            font=("Segoe UI", 10, "bold"),
-            bg=C_BTN_NORMAL_BG,
-            fg=C_BTN_NORMAL_FG,
-            activebackground=C_BTN_NORMAL_ACTIVE,
-            disabledforeground="#94a3b8",
-            relief="flat",
-            bd=0,
-            padx=14,
-            pady=6,
-            cursor="hand2",
-            command=self._deselect_all,
+        self.btn_none = self._make_button(
+            self.toolbar, tr("deselect_all"), self._deselect_all, padx=14, pady=6
         )
         self.btn_none.pack(side="left", padx=(0, 14))
 
@@ -938,92 +1052,12 @@ class MainWindow(tk.Tk):
         self.combo_arch.pack(side="left", ipady=3)
         self.combo_arch.bind("<<ComboboxSelected>>", lambda e: self._apply_arch_filter())
 
-        self.btn_download = tk.Button(
-            self.toolbar,
-            text=tr("download"),
-            font=("Segoe UI", 10, "bold"),
-            bg=C_ACCENT,
-            fg="#ffffff",
-            activebackground=C_ACCENT_HOVER,
-            activeforeground="#ffffff",
-            disabledforeground=C_ACCENT_DISABLED_FG,
-            relief="flat",
-            bd=0,
-            padx=20,
-            pady=7,
-            cursor="hand2",
-            command=self._start_download,
+        self.btn_download = self._make_button(
+            self.toolbar, tr("download"), self._start_download, accent=True, padx=20, pady=6
         )
         self.btn_download.pack(side="right")
 
-        # ── 5. Footer (Anchored to bottom FIRST so it never gets clipped on resize) ──
-        self.footer = tk.Frame(self.root_frame, bg=C_BG_WINDOW)
-        self.footer.pack(side="bottom", fill="x")
-
-        # Right side: Clear list button (packed first to anchor right edge)
-        self.btn_clear = tk.Button(
-            self.footer,
-            text=tr("clear_list"),
-            font=("Segoe UI", 9, "bold"),
-            bg=C_BTN_NORMAL_BG,
-            fg=C_BTN_NORMAL_FG,
-            activebackground=C_BTN_NORMAL_ACTIVE,
-            disabledforeground="#94a3b8",
-            relief="flat",
-            bd=0,
-            padx=16,
-            pady=5,
-            cursor="hand2",
-            command=self._clear_list,
-        )
-        self.btn_clear.pack(side="right", padx=(10, 0))
-
-        # Left side: Save folder path + Change... + Open save folder
-        self.lbl_save_dir = tk.Label(
-            self.footer,
-            text=tr("save_dir", path=self.download_dir),
-            font=("Segoe UI", 9),
-            bg=C_BG_WINDOW,
-            fg=C_TEXT_SECONDARY,
-            anchor="w",
-        )
-        self.lbl_save_dir.pack(side="left")
-
-        self.btn_change_dir = tk.Button(
-            self.footer,
-            text=tr("change_folder"),
-            font=("Segoe UI", 9, "bold"),
-            bg=C_BTN_NORMAL_BG,
-            fg=C_BTN_NORMAL_FG,
-            activebackground=C_BTN_NORMAL_ACTIVE,
-            disabledforeground="#94a3b8",
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=5,
-            cursor="hand2",
-            command=self._change_dir,
-        )
-        self.btn_change_dir.pack(side="left", padx=(10, 6))
-
-        self.btn_open = tk.Button(
-            self.footer,
-            text=tr("open_folder"),
-            font=("Segoe UI", 9, "bold"),
-            bg=C_BTN_NORMAL_BG,
-            fg=C_BTN_NORMAL_FG,
-            activebackground=C_BTN_NORMAL_ACTIVE,
-            disabledforeground="#94a3b8",
-            relief="flat",
-            bd=0,
-            padx=14,
-            pady=5,
-            cursor="hand2",
-            command=self._open_directory,
-        )
-        self.btn_open.pack(side="left")
-
-        # ── 6. Table (ttk.Treeview — expands/shrinks vertically between top & bottom) ──
+        # ── 5. Table (Created BEFORE Footer so keyboard Tab order matches visual top-to-bottom flow) ──
         self.table_frame = tk.Frame(
             self.root_frame,
             bg=C_BG_CARD,
@@ -1033,7 +1067,6 @@ class MainWindow(tk.Tk):
             highlightcolor=C_BORDER,
             highlightthickness=1,
         )
-        self.table_frame.pack(side="top", fill="both", expand=True, pady=(0, 10))
 
         # Integrated Table Header Bar (Left: App Name • ID • Publisher | Right: Total / Selected Summary)
         self.table_header_bar = tk.Frame(
@@ -1099,27 +1132,99 @@ class MainWindow(tk.Tk):
 
         self.tree.tag_configure("even", background=C_TABLE_BG)
         self.tree.tag_configure("odd", background=C_TABLE_ROW_ALT)
+        self.tree.tag_configure("hover", background=C_TABLE_ROW_HOVER)
 
         self.scrollbar = ttk.Scrollbar(
             self.table_frame, orient="vertical", command=self.tree.yview
         )
         self.tree.configure(yscrollcommand=self._on_tree_yscroll)
 
-        self.tree.pack(side="left", fill="both", expand=True)
-        self.scrollbar.pack(side="right", fill="y")
+        self._empty_label = tk.Label(
+            self.tree,
+            text=tr("empty_table_idle"),
+            font=("Segoe UI", 10),
+            bg=C_TABLE_BG,
+            fg="#64748b",
+            justify="center",
+        )
 
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._sync_status_cells())
-        self.tree.bind("<Configure>", lambda e: self.after_idle(self._sync_status_cells))
+        self.tree.bind("<Configure>", lambda e: self._schedule_sync_status_cells())
+        self.tree.bind("<Motion>", self._on_tree_motion)
+        self.tree.bind("<Leave>", self._on_tree_leave)
+        self.tree.bind("<MouseWheel>", self._on_tree_mousewheel, add="+")
         self.tree.bind("<Button-1>", self._on_tree_left_click)
-        self.tree.bind("<ButtonRelease-1>", lambda e: self.after_idle(self._sync_status_cells))
+        self.tree.bind("<ButtonRelease-1>", lambda e: self._schedule_sync_status_cells())
         self.tree.bind("<space>", self._on_tree_space_toggle)
+        self.tree.bind("<Control-a>", lambda e: (self._select_all(), "break")[1])
+        self.tree.bind("<Control-A>", lambda e: (self._select_all(), "break")[1])
         self.tree.bind("<Button-3>", self._on_tree_right_click)
+
+        # ── 6. Footer (Created left-to-right for Tab order; packed side="bottom" FIRST so it never clips) ──
+        self.footer = tk.Frame(self.root_frame, bg=C_BG_WINDOW)
+        self.lbl_save_dir = tk.Label(
+            self.footer,
+            text=self._format_save_dir_text(self.download_dir),
+            font=("Segoe UI", 9),
+            bg=C_BG_WINDOW,
+            fg=C_TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.btn_change_dir = self._make_button(
+            self.footer, tr("change_folder"), self._change_dir, font=("Segoe UI", 9, "bold"), padx=12, pady=4
+        )
+        self.btn_open = self._make_button(
+            self.footer, tr("open_folder"), self._open_directory, font=("Segoe UI", 9, "bold"), padx=14, pady=4
+        )
+        self.btn_clear = self._make_button(
+            self.footer, tr("clear_list"), self._clear_list, font=("Segoe UI", 9, "bold"), padx=16, pady=4
+        )
+
+        self.footer.pack(side="bottom", fill="x")
+        self.footer.bind("<Configure>", lambda e: self._refresh_save_dir_label())
+        self.btn_clear.pack(side="right", padx=(10, 0))
+        self.lbl_save_dir.pack(side="left")
+        self.btn_change_dir.pack(side="left", padx=(10, 6))
+        self.btn_open.pack(side="left")
+
+        self.table_frame.pack(side="top", fill="both", expand=True, pady=(0, 10))
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.scrollbar.pack(side="right", fill="y")
+        self._sync_empty_state()
 
         self.context_menu = FlatContextMenu(self)
         self.dropdown_menu = FlatContextMenu(self)
         self._bind_flat_combobox(self.combo_ring)
         self._bind_flat_combobox(self.combo_arch)
         self.bind("<Button-1>", self._on_window_click, add="+")
+
+    def _update_input_border(self, event=None):
+        try:
+            focused = self.focus_get() is self.entry_query
+        except KeyError:
+            focused = False
+        if focused:
+            color = C_BORDER_FOCUS
+        elif self._input_hovered:
+            color = C_BORDER_HOVER
+        else:
+            color = C_BORDER
+        self.search_input_card.config(highlightbackground=color)
+
+    def _on_input_enter(self, event=None):
+        self._input_hovered = True
+        self._update_input_border()
+
+    def _on_input_leave(self, event=None):
+        try:
+            px, py = self.winfo_pointerxy()
+            under = self.winfo_containing(px, py)
+            if under in (self.search_input_card, self.entry_query):
+                return
+        except (tk.TclError, KeyError):
+            pass
+        self._input_hovered = False
+        self._update_input_border()
 
     def _on_window_click(self, event):
         w = event.widget
@@ -1170,7 +1275,26 @@ class MainWindow(tk.Tk):
         if enabled:
             btn.config(state="normal", cursor="hand2")
         else:
-            btn.config(state="disabled", cursor="arrow")
+            btn.config(state="disabled", bg=C_BTN_NORMAL_BG, cursor="arrow")
+
+    def _set_controls_busy(
+        self,
+        busy: bool,
+        search_text: Optional[str] = None,
+        download_text: Optional[str] = None,
+        lock_dir: bool = False,
+    ):
+        enabled = not busy
+        self._set_accent_btn_state(
+            self.btn_search, enabled, search_text or tr("search")
+        )
+        self._set_accent_btn_state(
+            self.btn_download, enabled, download_text or tr("download")
+        )
+        for btn in (self.btn_clear, self.btn_all, self.btn_none):
+            self._set_secondary_btn_state(btn, enabled)
+        if lock_dir or enabled:
+            self._set_secondary_btn_state(self.btn_change_dir, enabled)
 
     # ───────────────────────────────────────────────────────────────
     # Info & Status Notifications
@@ -1194,32 +1318,30 @@ class MainWindow(tk.Tk):
         self.lbl_app_name.config(text=app_header_text, fg=app_header_fg)
 
         # 2. Single-line Unified Status Label below Search Row (self.lbl_app_meta)
-        if self._info_state == "idle":
-            status_line = tr("info_idle_meta")
-        elif self._info_state == "connecting":
-            status_line = self._progress_text or tr("info_init")
-        elif self._info_state == "error":
-            status_line = ""
-        elif self._info_state == "result" and self.product_info:
-            status_line = tr("status_ready_select")
-        else:
-            status_line = ""
+        if not self._notice:
+            if self._info_state == "idle":
+                status_line = tr("info_idle_meta")
+            elif self._info_state == "connecting":
+                status_line = self._progress_text or tr("info_init")
+            elif self._info_state == "result" and self.product_info:
+                status_line = tr("status_ready_select")
+            else:
+                status_line = ""
+            self.lbl_app_meta.config(text=status_line)
 
-        self.lbl_app_meta.config(text=status_line)
         self._style_meta()
         self._update_summary()
 
     def _style_meta(self):
         if self._notice:
             kind, text = self._notice
-            self.lbl_app_meta.config(text=text)
             color = {
                 "info": C_SUMMARY,
                 "success": C_NOTICE_SUCCESS,
                 "warning": C_NOTICE_WARNING,
                 "error": C_NOTICE_ERROR,
             }.get(kind, C_TEXT_PRIMARY)
-            self.lbl_app_meta.config(fg=color, font=("Segoe UI", 10, "bold"))
+            self.lbl_app_meta.config(text=text, fg=color, font=("Segoe UI", 10, "bold"))
         elif self._info_state == "connecting":
             self.lbl_app_meta.config(fg=C_SUMMARY, font=("Segoe UI", 10, "bold"))
         else:
@@ -1251,11 +1373,8 @@ class MainWindow(tk.Tk):
         ring = ["Retail", "Release Preview", "Insider Slow", "Insider Fast"][ring_idx]
 
         self._worker_active = True
-        self._set_accent_btn_state(self.btn_search, False, tr("searching"))
-        self._set_accent_btn_state(self.btn_download, False, tr("download"))
-        self._set_secondary_btn_state(self.btn_clear, False)
-        self._set_secondary_btn_state(self.btn_all, False)
-        self._set_secondary_btn_state(self.btn_none, False)
+        self._bump_ui_poll()
+        self._set_controls_busy(True, search_text=tr("searching"))
         self._notice = None
         self._notice_reason = ""
         self._progress_text = ""
@@ -1269,16 +1388,14 @@ class MainWindow(tk.Tk):
             try:
                 def on_status(key, params):
                     msg = tr(key, **params)
-                    self._run_on_ui(lambda k=key, p=params, m=msg: self._on_search_step(k, p, m))
+                    self._run_on_ui(self._on_search_step, key, params, msg)
 
                 info, packages = self.api.search(query, ring=ring, on_status=on_status)
-                self._run_on_ui(lambda: self._on_search_ok(info, packages))
+                self._run_on_ui(self._on_search_ok, info, packages)
             except StoreError as e:
-                err_msg = tr(e.key, **e.params)
-                self._run_on_ui(lambda: self._on_search_error(err_msg))
+                self._run_on_ui(self._on_search_error, tr(e.key, **e.params))
             except Exception as e:
-                err_msg = tr("err_network", msg=str(e))
-                self._run_on_ui(lambda: self._on_search_error(err_msg))
+                self._run_on_ui(self._on_search_error, tr("err_network", msg=str(e)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1301,11 +1418,7 @@ class MainWindow(tk.Tk):
 
     def _on_search_ok(self, info: ProductInfo, packages: list):
         self._worker_active = False
-        self._set_accent_btn_state(self.btn_search, True, tr("search"))
-        self._set_accent_btn_state(self.btn_download, True, tr("download"))
-        self._set_secondary_btn_state(self.btn_clear, True)
-        self._set_secondary_btn_state(self.btn_all, True)
-        self._set_secondary_btn_state(self.btn_none, True)
+        self._set_controls_busy(False)
         self.product_info = info
 
         def sort_key(p: PackageFile):
@@ -1334,11 +1447,7 @@ class MainWindow(tk.Tk):
 
     def _on_search_error(self, message: str):
         self._worker_active = False
-        self._set_accent_btn_state(self.btn_search, True, tr("search"))
-        self._set_accent_btn_state(self.btn_download, True, tr("download"))
-        self._set_secondary_btn_state(self.btn_clear, True)
-        self._set_secondary_btn_state(self.btn_all, True)
-        self._set_secondary_btn_state(self.btn_none, True)
+        self._set_controls_busy(False)
         self._info_state, self._info_text = "error", message
         self._notice = ("error", message)
         self._notice_reason = "search_error"
@@ -1347,9 +1456,66 @@ class MainWindow(tk.Tk):
     # ───────────────────────────────────────────────────────────────
     # Table & Multi-row Selection
     # ───────────────────────────────────────────────────────────────
+    def _schedule_sync_status_cells(self):
+        if not self._sync_pending:
+            self._sync_pending = True
+            self.after_idle(self._run_scheduled_sync_status_cells)
+
+    def _run_scheduled_sync_status_cells(self):
+        self._sync_pending = False
+        self._sync_status_cells()
+        self._sync_empty_state()
+
+    def _sync_empty_state(self):
+        if not hasattr(self, "_empty_label") or not self._empty_label.winfo_exists():
+            return
+        if self.tree.get_children():
+            if self._empty_label.place_info():
+                self._empty_label.place_forget()
+            return
+        if self.packages and self.combo_arch.current() > 0:
+            arch_name = ARCH_FILTERS[self.combo_arch.current() - 1]
+            msg = tr("empty_table_filtered", arch=arch_name)
+        else:
+            msg = tr("empty_table_idle")
+        self._empty_label.config(text=msg)
+        self._empty_label.place(relx=0.5, rely=0.55, anchor="center")
+
     def _on_tree_yscroll(self, first, last):
         self.scrollbar.set(first, last)
-        self.after_idle(self._sync_status_cells)
+        self._schedule_sync_status_cells()
+        self._schedule_hover_refresh()
+
+    def _on_tree_mousewheel(self, event=None):
+        self._schedule_hover_refresh()
+
+    def _schedule_hover_refresh(self):
+        if not self._hover_sync_pending and not self._closing:
+            self._hover_sync_pending = True
+            self.after_idle(self._refresh_hovered_row_from_pointer)
+
+    def _refresh_hovered_row_from_pointer(self):
+        self._hover_sync_pending = False
+        if self._closing or not self.tree.winfo_exists():
+            return
+        try:
+            px, py = self.winfo_pointerxy()
+            under = self.winfo_containing(px, py)
+        except (tk.TclError, KeyError):
+            return
+        if under is self.tree:
+            x = px - self.tree.winfo_rootx()
+            y = py - self.tree.winfo_rooty()
+            region = self.tree.identify_region(x, y)
+            iid = self.tree.identify_row(y) if region in ("tree", "cell") else None
+            self._set_hovered_row(iid or None)
+        elif under in self._status_cells.values():
+            for item_id, lbl in self._status_cells.items():
+                if lbl is under:
+                    self._set_hovered_row(item_id)
+                    break
+        elif self._hovered_row_iid is not None:
+            self._set_hovered_row(None)
 
     def _clear_status_cells(self):
         for lbl in self._status_cells.values():
@@ -1358,6 +1524,7 @@ class MainWindow(tk.Tk):
             except Exception:
                 pass
         self._status_cells.clear()
+        self._status_cell_cache.clear()
 
     def _reset_table_data(self):
         self._clear_status_cells()
@@ -1367,8 +1534,46 @@ class MainWindow(tk.Tk):
         self.checked_rows.clear()
         self._last_clicked_row = None
         self._context_row = None
+        self._hovered_row_iid = None
+        self._row_base_tags.clear()
         self.tree.heading("#0", image=self._img_unchecked)
         self.lbl_summary.config(text="")
+        self._sync_empty_state()
+
+    def _set_hovered_row(self, iid: Optional[str]):
+        if iid and not self.tree.exists(iid):
+            iid = None
+        if iid == self._hovered_row_iid:
+            return
+        prev = self._hovered_row_iid
+        self._hovered_row_iid = iid
+        if prev and self.tree.exists(prev):
+            self.tree.item(prev, tags=(self._row_base_tags.get(prev, "even"),))
+        if iid:
+            self.tree.item(iid, tags=("hover",))
+        self._sync_status_cells()
+
+    def _on_tree_motion(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        col = self.tree.identify_column(event.x)
+        over_checkbox = (region in ("tree", "heading")) and (col == "#0" or region == "tree")
+        desired_cursor = "hand2" if over_checkbox else ""
+        if str(self.tree.cget("cursor")) != desired_cursor:
+            self.tree.config(cursor=desired_cursor)
+        iid = self.tree.identify_row(event.y) if region in ("tree", "cell") else None
+        self._set_hovered_row(iid or None)
+
+    def _on_tree_leave(self, event=None):
+        try:
+            px, py = self.winfo_pointerxy()
+            under = self.winfo_containing(px, py)
+            if under is self.tree or under in self._status_cells.values():
+                return
+        except (tk.TclError, KeyError):
+            pass
+        if str(self.tree.cget("cursor")) != "":
+            self.tree.config(cursor="")
+        self._set_hovered_row(None)
 
     def _get_row_status_color(self, row: int) -> str:
         if 0 <= row < len(self.row_states):
@@ -1399,20 +1604,29 @@ class MainWindow(tk.Tk):
             self._sync_status_cells()
             return "break"
 
-        def _on_rclick(event, item_id=iid):
+        def _on_rclick(event):
             event.x = event.x_root - self.tree.winfo_rootx()
             event.y = event.y_root - self.tree.winfo_rooty()
             self._on_tree_right_click(event)
 
         def _on_wheel(event):
             self.tree.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            self._schedule_hover_refresh()
             return "break"
 
         lbl.bind("<Button-1>", _on_click)
         lbl.bind("<Button-3>", _on_rclick)
         lbl.bind("<MouseWheel>", _on_wheel)
+        lbl.bind("<Enter>", lambda e, item_id=iid: self._set_hovered_row(item_id))
+        lbl.bind("<Leave>", self._on_tree_leave)
         self._status_cells[iid] = lbl
         return lbl
+
+    def _hide_status_cell(self, iid: str):
+        lbl = self._status_cells.get(iid)
+        self._status_cell_cache.pop(iid, None)
+        if lbl is not None and lbl.winfo_exists() and lbl.place_info():
+            lbl.place_forget()
 
     def _sync_status_cells(self):
         if not self.row_states:
@@ -1423,9 +1637,9 @@ class MainWindow(tk.Tk):
         selected_set = set(self.tree.selection())
         visible_children = set(self.tree.get_children())
 
-        for iid, lbl in list(self._status_cells.items()):
+        for iid in list(self._status_cells):
             if iid not in visible_children:
-                lbl.place_forget()
+                self._hide_status_cell(iid)
 
         for iid in visible_children:
             if not iid.isdigit():
@@ -1435,38 +1649,49 @@ class MainWindow(tk.Tk):
                 continue
             state = self.row_states[r]
             st_key = state[0]
+            if st_key == "ready":
+                self._hide_status_cell(iid)
+                continue
             text = self.tree.set(iid, "status")
-            if st_key == "ready" or not text:
-                if iid in self._status_cells:
-                    self._status_cells[iid].place_forget()
+            if not text:
+                self._hide_status_cell(iid)
                 continue
 
             bbox = self.tree.bbox(iid, "status")
             if not bbox or len(bbox) != 4:
-                if iid in self._status_cells:
-                    self._status_cells[iid].place_forget()
+                self._hide_status_cell(iid)
                 continue
 
             x, y, w, h = bbox
             if y < 20 or w <= 4 or h <= 4:
-                if iid in self._status_cells:
-                    self._status_cells[iid].place_forget()
+                self._hide_status_cell(iid)
                 continue
 
             tags = self.tree.item(iid, "tags") or ()
             if iid in selected_set:
                 bg = C_TABLE_SEL_BG
+            elif "hover" in tags:
+                bg = C_TABLE_ROW_HOVER
             elif "odd" in tags:
                 bg = C_TABLE_ROW_ALT
             else:
                 bg = C_TABLE_BG
 
             fg = STATUS_COLOR_MAP.get(st_key, C_TABLE_FG)
-            lbl = self._get_or_create_status_cell(iid)
-            lbl.config(text=text, fg=fg, bg=bg)
-            lbl.place(x=x + 1, y=y + 1, width=w - 2, height=h - 2)
+            px, py, pw, ph = x + 1, y + 1, w - 2, h - 2
+            new_state = (text, fg, bg, px, py, pw, ph)
+            prev_state = self._status_cell_cache.get(iid)
+            if prev_state == new_state:
+                continue
 
-    def _render_row_status(self, row: int):
+            lbl = self._get_or_create_status_cell(iid)
+            if prev_state is None or prev_state[:3] != new_state[:3]:
+                lbl.config(text=text, fg=fg, bg=bg)
+            if prev_state is None or prev_state[3:] != new_state[3:]:
+                lbl.place(x=px, y=py, width=pw, height=ph)
+            self._status_cell_cache[iid] = new_state
+
+    def _render_row_status(self, row: int, sync: bool = True):
         if row >= len(self.row_states):
             return
         state = self.row_states[row]
@@ -1485,9 +1710,11 @@ class MainWindow(tk.Tk):
                 "cancelled": "st_cancelled",
             }
             text = tr(status_map.get(state[0], "st_ready"))
-        if self.tree.exists(str(row)):
-            self.tree.set(str(row), "status", text)
-            self._sync_status_cells()
+        iid = str(row)
+        if self.tree.exists(iid):
+            self.tree.set(iid, "status", text)
+            if sync:
+                self._sync_status_cells()
 
     def _get_visible_checked_iids(self) -> list[str]:
         return [
@@ -1640,13 +1867,20 @@ class MainWindow(tk.Tk):
         to_refocus = []
         vis_idx = 0
 
+        for iid in list(self._status_cells):
+            self._hide_status_cell(iid)
+        self._status_cell_cache.clear()
+        self._hovered_row_iid = None
+        self._row_base_tags.clear()
         for r, pkg in enumerate(self.packages):
-            if wanted is not None and get_architecture(pkg.name) != wanted:
+            arch = get_architecture(pkg.name)
+            if wanted is not None and arch != wanted:
                 continue
             iid = str(r)
             ext_d = f".{pkg.extension}" if pkg.extension else ""
-            arch_d = get_architecture(pkg.name) or tr("arch_other")
+            arch_d = arch or tr("arch_other")
             row_tag = "even" if vis_idx % 2 == 0 else "odd"
+            self._row_base_tags[iid] = row_tag
             vis_idx += 1
             chk_img = self._img_checked if r in self.checked_rows else self._img_unchecked
             self.tree.insert(
@@ -1657,7 +1891,7 @@ class MainWindow(tk.Tk):
                 values=(pkg.name, ext_d, arch_d, pkg.size_str, ""),
                 tags=(row_tag,),
             )
-            self._render_row_status(r)
+            self._render_row_status(r, sync=False)
             if iid in currently_focused:
                 to_refocus.append(iid)
 
@@ -1671,6 +1905,7 @@ class MainWindow(tk.Tk):
             self._render_info()
         self._update_summary()
         self._sync_status_cells()
+        self._sync_empty_state()
 
     # ───────────────────────────────────────────────────────────────
     # Right-Click Context Menu
@@ -1779,6 +2014,8 @@ class MainWindow(tk.Tk):
         base_name = os.path.splitext(os.path.basename(save_path))[0]
         out_dir = os.path.join(os.path.dirname(save_path), base_name)
 
+        self._extracting_count += 1
+        self._bump_ui_poll()
         self._notify("info", tr("msg_extracting", name=pkg.name), reason="extracting")
 
         last_update = [0.0]
@@ -1789,28 +2026,35 @@ class MainWindow(tk.Tk):
                 last_update[0] = now
                 pct = (done * 100 // total) if total > 0 else 0
                 msg = f"{tr('msg_extracting', name=pkg.name)} ({pct}%)"
-                self._run_on_ui(lambda m=msg: self._notify("info", m, reason="extracting") if self._notice_reason == "extracting" else None)
+                self._run_on_ui(self._update_extract_progress, msg)
 
         def worker():
             try:
                 dest = extract_package(save_path, out_dir, progress_callback=on_progress)
-                def on_done():
-                    folder_name = os.path.basename(dest)
-                    success_msg = tr("ok_extract", folder=folder_name, dest=folder_name)
-                    self._notify("success", success_msg, reason="extracted")
-                    try:
-                        os.startfile(dest)
-                    except Exception:
-                        pass
-                self._run_on_ui(on_done)
+                self._run_on_ui(self._on_extract_done, dest)
             except Exception as exc:
-                err_msg = str(exc)
-                def on_err(m=err_msg):
-                    fail_msg = tr("err_extract", msg=m, err=m)
-                    self._notify("error", fail_msg, reason="extract_err")
-                self._run_on_ui(on_err)
+                self._run_on_ui(self._on_extract_error, str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _update_extract_progress(self, msg: str):
+        if self._notice_reason == "extracting":
+            self._notify("info", msg, reason="extracting")
+
+    def _on_extract_done(self, dest: str):
+        self._extracting_count = max(0, self._extracting_count - 1)
+        folder_name = os.path.basename(dest)
+        success_msg = tr("ok_extract", folder=folder_name)
+        self._notify("success", success_msg, reason="extracted")
+        try:
+            os.startfile(dest)
+        except Exception:
+            pass
+
+    def _on_extract_error(self, err_msg: str):
+        self._extracting_count = max(0, self._extracting_count - 1)
+        fail_msg = tr("err_extract", msg=err_msg)
+        self._notify("error", fail_msg, reason="extract_err")
 
     def _open_selected_file_location(self):
         row = self._resolve_target_row()
@@ -1931,17 +2175,14 @@ class MainWindow(tk.Tk):
 
         self._worker_active = True
         self._downloading = True
+        self._bump_ui_poll()
         self._cancel_event.clear()
-        self._set_accent_btn_state(self.btn_download, False, tr("downloading"))
-        self._set_accent_btn_state(self.btn_search, False, tr("search"))
-        self._set_secondary_btn_state(self.btn_clear, False)
-        self._set_secondary_btn_state(self.btn_change_dir, False)
-        self._set_secondary_btn_state(self.btn_all, False)
-        self._set_secondary_btn_state(self.btn_none, False)
+        self._set_controls_busy(True, download_text=tr("downloading"), lock_dir=True)
 
         # Immediately mark all selected files as Waiting in queue
         for r, _, _ in tasks:
-            self._on_row_state(r, "waiting")
+            self._on_row_state(r, "waiting", sync=False)
+        self._sync_status_cells()
 
         total_tasks = len(tasks)
         self._notify(
@@ -1958,18 +2199,11 @@ class MainWindow(tk.Tk):
                 if self._cancel_event.is_set():
                     cancelled = True
                     for rem_r, _, _ in tasks[idx:]:
-                        self._run_on_ui(lambda r=rem_r: self._on_row_state(r, "cancelled"))
+                        self._run_on_ui(self._on_row_state, rem_r, "cancelled")
                     break
                 file_idx = idx + 1
                 start_msg = self._format_dl_start_msg(file_idx, total_tasks, pkg, save_path)
-                self._run_on_ui(
-                    lambda r=row, msg=start_msg: (
-                        self._on_row_state(r, "downloading"),
-                        self._notify("info", msg, reason="downloading")
-                        if not self._cancel_event.is_set()
-                        else None,
-                    )
-                )
+                self._run_on_ui(self._on_file_download_start, row, start_msg)
                 last = [-1, 0.0]
 
                 def on_progress(
@@ -1988,9 +2222,7 @@ class MainWindow(tk.Tk):
                         last[0] = pct
                         last[1] = now
                         self._run_on_ui(
-                            lambda r=r, pc=pct, d=dl, t=eff_total, fi=fi, pn=p_name: self._on_progress(
-                                r, pc, d, t, fi, total_tasks, pn
-                            )
+                            self._on_progress, r, pct, dl, eff_total, fi, total_tasks, p_name
                         )
 
                 try:
@@ -2003,20 +2235,25 @@ class MainWindow(tk.Tk):
                         expected_digest=pkg.digest,
                         expected_digest_sha256=getattr(pkg, "digest_sha256", ""),
                     )
-                    self._run_on_ui(lambda r=row: self._on_row_state(r, "done"))
+                    self._run_on_ui(self._on_row_state, row, "done")
                     ok += 1
                 except DownloadCancelledError:
                     cancelled = True
                     for rem_r, _, _ in tasks[idx:]:
-                        self._run_on_ui(lambda r=rem_r: self._on_row_state(r, "cancelled"))
+                        self._run_on_ui(self._on_row_state, rem_r, "cancelled")
                     break
                 except Exception:
-                    self._run_on_ui(lambda r=row: self._on_row_state(r, "error"))
+                    self._run_on_ui(self._on_row_state, row, "error")
                     fail += 1
 
-            self._run_on_ui(lambda: self._on_download_done(ok, fail, cancelled))
+            self._run_on_ui(self._on_download_done, ok, fail, cancelled)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _on_file_download_start(self, row: int, msg: str):
+        self._on_row_state(row, "downloading")
+        if not self._cancel_event.is_set():
+            self._notify("info", msg, reason="downloading")
 
     def _on_progress(
         self,
@@ -2050,19 +2287,14 @@ class MainWindow(tk.Tk):
                 )
             self._notify("info", msg, reason="downloading")
 
-    def _on_row_state(self, row: int, state: str):
+    def _on_row_state(self, row: int, state: str, sync: bool = True):
         self.row_states[row] = (state,)
-        self._render_row_status(row)
+        self._render_row_status(row, sync=sync)
 
     def _on_download_done(self, ok: int, fail: int, cancelled: bool = False):
         self._worker_active = False
         self._downloading = False
-        self._set_accent_btn_state(self.btn_download, True, tr("download"))
-        self._set_accent_btn_state(self.btn_search, True, tr("search"))
-        self._set_secondary_btn_state(self.btn_clear, True)
-        self._set_secondary_btn_state(self.btn_change_dir, True)
-        self._set_secondary_btn_state(self.btn_all, True)
-        self._set_secondary_btn_state(self.btn_none, True)
+        self._set_controls_busy(False)
         if cancelled:
             self._notify("warning", tr("msg_dl_cancelled", ok=ok), reason="dl_cancelled")
             return
@@ -2079,6 +2311,47 @@ class MainWindow(tk.Tk):
     # ───────────────────────────────────────────────────────────────
     # Folder Actions
     # ───────────────────────────────────────────────────────────────
+    def _format_save_dir_text(self, path: str) -> str:
+        if not hasattr(self, "_save_dir_font"):
+            self._save_dir_font = tkfont.Font(family="Segoe UI", size=9)
+        footer_w = self.footer.winfo_width() if hasattr(self, "footer") else 0
+        reserved = 360
+        if hasattr(self, "btn_clear"):
+            reserved = (
+                self.btn_change_dir.winfo_reqwidth()
+                + self.btn_open.winfo_reqwidth()
+                + self.btn_clear.winfo_reqwidth()
+                + 40
+            )
+        avail_px = (footer_w - reserved) if footer_w > reserved else 480
+        full_text = tr("save_dir", path=path)
+        if self._save_dir_font.measure(full_text) <= avail_px:
+            return full_text
+
+        lo, hi = 12, len(path)
+        best = f"{path[:6]}...{path[-6:]}" if len(path) > 15 else path
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            keep_left = max(6, (mid - 3) // 2)
+            keep_right = max(6, mid - 3 - keep_left)
+            if keep_left + keep_right >= len(path) - 3:
+                cand_path = path
+            else:
+                cand_path = f"{path[:keep_left]}...{path[-keep_right:]}"
+            cand_text = tr("save_dir", path=cand_path)
+            if self._save_dir_font.measure(cand_text) <= avail_px:
+                best = cand_path
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return tr("save_dir", path=best)
+
+    def _refresh_save_dir_label(self):
+        if hasattr(self, "lbl_save_dir") and self.lbl_save_dir.winfo_exists():
+            txt = self._format_save_dir_text(self.download_dir)
+            if self.lbl_save_dir.cget("text") != txt:
+                self.lbl_save_dir.config(text=txt)
+
     def _change_dir(self):
         d = filedialog.askdirectory(
             parent=self,
@@ -2090,7 +2363,7 @@ class MainWindow(tk.Tk):
             self.download_dir = norm_d
             self.cfg["download_dir"] = norm_d
             save_config(self.cfg)
-            self.lbl_save_dir.config(text=tr("save_dir", path=norm_d))
+            self._refresh_save_dir_label()
 
     def _open_directory(self):
         folder_path = os.path.abspath(os.path.normpath(self.download_dir))

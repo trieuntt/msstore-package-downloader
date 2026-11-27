@@ -57,6 +57,30 @@ REST_HEADERS = {
 }
 NS_CWS = "http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService"
 CDN_WORKERS = 8          # số luồng song song khi phân giải link CDN
+DOWNLOAD_CHUNK_SIZE = 256 * 1024   # 256 KB stream chunk (giảm overhead vòng lặp Python)
+HASH_CHUNK_SIZE = 1024 * 1024      # 1 MB buffer khi băm file trên đĩa
+
+# Pre-compiled regex patterns (tránh biên dịch lại trong vòng lặp parse XML/JSON)
+_RE_WUCAT = re.compile(r'"WuCategoryId"\s*:\s*"([0-9a-fA-F-]{36})"')
+_RE_UPDATE_INFO = re.compile(r"<UpdateInfo>(.*?)</UpdateInfo>", re.DOTALL)
+_RE_UPDATE_BLOCK = re.compile(r"<Update>(.*?)</Update>", re.DOTALL)
+_RE_ID = re.compile(r"<ID>(\d+)</ID>")
+_RE_UPDATE_ID = re.compile(r'UpdateID="([0-9a-fA-F-]{36})"')
+_RE_REV = re.compile(r'RevisionNumber="(\d+)"')
+_RE_FILE_TAG = re.compile(r"<File\s+([^>]*?)>(.*?)</File>|<File\s+([^>]*?)/>", re.DOTALL)
+_RE_FILE_NAME = re.compile(r'FileName="([^"]+)"')
+_RE_INSTALLER_ID = re.compile(r'InstallerSpecificIdentifier="([^"]+)"')
+_RE_FILE_SIZE = re.compile(r'Size="(\d+)"')
+_RE_DIGEST = re.compile(r'Digest="([^"]+)"')
+_RE_SHA256 = re.compile(r"<AdditionalDigest[^>]*>([^<]+)</AdditionalDigest>")
+
+_RE_PID_EXACT = re.compile(r"[A-Za-z0-9]{12}")
+_RE_PID_DETAIL = re.compile(r"/detail/([A-Za-z0-9]{12})(?:[/?#&]|$)", re.IGNORECASE)
+_RE_PID_PARAM = re.compile(r"productId[=/]([A-Za-z0-9]{12})(?:[/?#&]|$)", re.IGNORECASE)
+_RE_PID_SLASH = re.compile(r"/([A-Za-z0-9]{12})(?:[?#&]|$)")
+_RE_PID_STORE9 = re.compile(r"\b(9[A-Za-z0-9]{11})\b")
+_RE_URL_ORIGIN = re.compile(r"^[a-zA-Z]+://[^/]+")
+_RE_PID_WORD = re.compile(r"\b([A-Za-z0-9]{12})\b")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -145,6 +169,13 @@ class MSStoreAPI:
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
 
+    def close(self):
+        """Close the underlying HTTP session."""
+        try:
+            self.session.close()
+        except Exception:
+            pass
+
     # ───────────────────────────────────────────────────────────────────────
     # Bước 0: Tra cứu thông tin sản phẩm qua DisplayCatalog
     # ───────────────────────────────────────────────────────────────────────
@@ -165,7 +196,7 @@ class MSStoreAPI:
 
         # WuCategoryId
         wu_cat_id = ""
-        m = re.search(r'"WuCategoryId"\s*:\s*"([0-9a-fA-F-]{36})"', resp.text)
+        m = _RE_WUCAT.search(resp.text)
         if m:
             wu_cat_id = m.group(1)
 
@@ -219,31 +250,30 @@ class MSStoreAPI:
         raw_xml = resp.text
 
         # 1. Parse UpdateIdentity (UpdateID, Revision) từ <UpdateInfo> theo ID
-        info_blocks = re.findall(r'<UpdateInfo>(.*?)</UpdateInfo>', raw_xml, re.DOTALL)
         id_to_identity = {}
-        for b in info_blocks:
-            id_m = re.search(r'<ID>(\d+)</ID>', b)
-            uid_m = re.search(r'UpdateID="([0-9a-fA-F-]{36})"', b)
-            rev_m = re.search(r'RevisionNumber="(\d+)"', b)
+        for b in _RE_UPDATE_INFO.findall(raw_xml):
+            id_m = _RE_ID.search(b)
+            uid_m = _RE_UPDATE_ID.search(b)
             if id_m and uid_m:
+                rev_m = _RE_REV.search(b)
                 id_to_identity[id_m.group(1)] = (uid_m.group(1), rev_m.group(1) if rev_m else "1")
 
         # 2. Parse File details từ <Update> theo cùng ID
-        update_blocks = re.findall(r'<Update>(.*?)</Update>', raw_xml, re.DOTALL)
         packages: list[PackageFile] = []
 
-        for b in update_blocks:
-            id_m = re.search(r'<ID>(\d+)</ID>', b)
+        for b in _RE_UPDATE_BLOCK.findall(raw_xml):
+            id_m = _RE_ID.search(b)
             if not id_m:
                 continue
             int_id = id_m.group(1)
-            if int_id not in id_to_identity:
+            identity = id_to_identity.get(int_id)
+            if identity is None:
                 continue
 
-            update_id, revision = id_to_identity[int_id]
+            update_id, revision = identity
             inner = html.unescape(b)
 
-            for f_m in re.finditer(r'<File\s+([^>]*?)>(.*?)</File>|<File\s+([^>]*?)/>', inner, re.DOTALL):
+            for f_m in _RE_FILE_TAG.finditer(inner):
                 if f_m.group(1) is not None:
                     attrs = f_m.group(1)
                     body = f_m.group(2) or ""
@@ -251,11 +281,11 @@ class MSStoreAPI:
                     attrs = f_m.group(3) or ""
                     body = ""
 
-                fname_m = re.search(r'FileName="([^"]+)"', attrs)
-                installer_m = re.search(r'InstallerSpecificIdentifier="([^"]+)"', attrs)
-                size_m = re.search(r'Size="(\d+)"', attrs)
-                digest_m = re.search(r'Digest="([^"]+)"', attrs)
-                sha256_m = re.search(r'<AdditionalDigest[^>]*>([^<]+)</AdditionalDigest>', body)
+                fname_m = _RE_FILE_NAME.search(attrs)
+                installer_m = _RE_INSTALLER_ID.search(attrs)
+                size_m = _RE_FILE_SIZE.search(attrs)
+                digest_m = _RE_DIGEST.search(attrs)
+                sha256_m = _RE_SHA256.search(body) if body else None
 
                 fn = fname_m.group(1) if fname_m else ""
                 ins = installer_m.group(1) if installer_m else ""
@@ -263,14 +293,14 @@ class MSStoreAPI:
                 dg = digest_m.group(1) if digest_m else ""
                 dg256 = sha256_m.group(1).strip() if sha256_m else ""
 
-                ext = fn.split(".")[-1] if "." in fn else ""
+                ext = fn.rsplit(".", 1)[-1] if "." in fn else ""
                 if ins:
                     real_name = f"{ins}.{ext}" if ext and not ins.endswith(f".{ext}") else ins
                 else:
                     real_name = fn
 
                 # file_guid để map với URL download
-                file_guid = fn.split(".")[0] if "." in fn else fn
+                file_guid = fn.split(".", 1)[0] if "." in fn else fn
 
                 packages.append(PackageFile(
                     name=real_name,
@@ -319,29 +349,32 @@ class MSStoreAPI:
                 root = ET.fromstring(resp.text)
                 digest_to_url: dict[str, str] = {}
                 urls: list[str] = []
+                fallback_urls: list[str] = []
 
                 for elem in root.iter():
-                    tag_name = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
-                    if tag_name == "FileLocation":
+                    tag = elem.tag
+                    if tag == "FileLocation" or tag.endswith("}FileLocation"):
                         f_digest = ""
                         f_url = ""
                         for child in elem:
-                            c_tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
-                            if c_tag == "FileDigest" and child.text:
+                            ctag = child.tag
+                            if (ctag == "FileDigest" or ctag.endswith("}FileDigest")) and child.text:
                                 f_digest = child.text.strip()
-                            elif c_tag == "Url" and child.text and child.text.strip().startswith("http"):
-                                f_url = child.text.strip()
+                            elif (ctag == "Url" or ctag.endswith("}Url")) and child.text:
+                                txt = child.text.strip()
+                                if txt.startswith("http"):
+                                    f_url = txt
                         if f_url:
                             urls.append(f_url)
                             if f_digest:
                                 digest_to_url[f_digest] = f_url
+                    elif (tag == "Url" or tag.endswith("}Url")) and elem.text:
+                        txt = elem.text.strip()
+                        if txt.startswith("http"):
+                            fallback_urls.append(txt)
 
-                # Fallback nếu XML trả về thẻ <Url> ngoài <FileLocation>
-                if not urls:
-                    for fl in root.iter():
-                        tag_name = fl.tag.split("}")[-1] if "}" in fl.tag else fl.tag
-                        if tag_name == "Url" and fl.text and fl.text.strip().startswith("http"):
-                            urls.append(fl.text.strip())
+                if not urls and fallback_urls:
+                    urls = fallback_urls
 
                 if urls:
                     return digest_to_url, urls
@@ -362,7 +395,7 @@ class MSStoreAPI:
     ) -> tuple[ProductInfo, list[PackageFile]]:
         """
         Pipeline hoàn chỉnh:
-        ProductID → DisplayCatalog → GetCookie → SyncUpdates → GetExtendedUpdateInfo2.
+        ProductID → (DisplayCatalog || GetCookie) → SyncUpdates → GetExtendedUpdateInfo2.
         """
         def status(key: str, **params):
             """Báo tiến trình dưới dạng (khoá i18n, tham số)."""
@@ -372,31 +405,38 @@ class MSStoreAPI:
         product_id = self._extract_product_id(query)
         status("prog_lookup", id=product_id)
 
-        # 0. DisplayCatalog
-        info = self.get_product_info(product_id)
-        status("prog_found", title=info.title, publisher=info.publisher)
+        pool = ThreadPoolExecutor(max_workers=CDN_WORKERS)
+        pool_wait = True
+        try:
+            # 0 & 1: Chạy song song DisplayCatalog và GetCookie vì độc lập nhau
+            fut_cookie = pool.submit(self._get_cookie)
+            try:
+                info = self.get_product_info(product_id)
+            except Exception:
+                fut_cookie.cancel()
+                pool_wait = False
+                raise
+            status("prog_found", title=info.title, publisher=info.publisher)
 
-        # 1. Cookie
-        status("prog_cookie")
-        cookie = self._get_cookie()
-        status("prog_cookie_ok")
+            status("prog_cookie")
+            cookie = fut_cookie.result()
+            status("prog_cookie_ok")
 
-        # 2. SyncUpdates
-        status("prog_sync", ring=ring)
-        packages = self._sync_updates(cookie, info.wu_category_id, ring)
-        status("prog_sync_ok", n=len(packages))
+            # 2. SyncUpdates
+            status("prog_sync", ring=ring)
+            packages = self._sync_updates(cookie, info.wu_category_id, ring)
+            status("prog_sync_ok", n=len(packages))
 
-        # 3. Lấy URL download nhóm theo unique update_id
-        unique_updates: dict[str, str] = {}  # update_id -> revision
-        for p in packages:
-            if p.update_id:
-                unique_updates[p.update_id] = p.revision
+            # 3. Lấy URL download nhóm theo unique update_id
+            unique_updates: dict[str, str] = {}  # update_id -> revision
+            for p in packages:
+                if p.update_id:
+                    unique_updates[p.update_id] = p.revision
 
-        status("prog_resolve", n=len(unique_updates))
-        resolved_locations: dict[str, tuple[dict[str, str], list[str]]] = {}
-        total = len(unique_updates)
-        if total:
-            with ThreadPoolExecutor(max_workers=min(CDN_WORKERS, total)) as pool:
+            status("prog_resolve", n=len(unique_updates))
+            resolved_locations: dict[str, tuple[dict[str, str], list[str]]] = {}
+            total = len(unique_updates)
+            if total:
                 futures = {
                     pool.submit(self._get_download_locations_for_update, uid, rev, ring): uid
                     for uid, rev in unique_updates.items()
@@ -405,6 +445,8 @@ class MSStoreAPI:
                     resolved_locations[futures[fut]] = fut.result()
                     if done % 5 == 0 or done == total:
                         status("prog_cdn", done=done, total=total)
+        finally:
+            pool.shutdown(wait=pool_wait, cancel_futures=not pool_wait)
 
         # Gán URL vào từng PackageFile:
         # Ưu tiên 1: Khớp chính xác mã băm SHA-1 (FileDigest == pkg.digest)
@@ -439,6 +481,29 @@ class MSStoreAPI:
     # Download (HTTP Range Resume + Atomic .part + SHA-256 / SHA-1)
     # ───────────────────────────────────────────────────────────────────────
     @staticmethod
+    def _select_hasher(
+        expected_digest: str = "",
+        expected_digest_sha256: str = "",
+    ) -> tuple[object, str, str]:
+        """Chọn hasher (ưu tiên SHA-256, fallback SHA-1). Trả về (hasher, target_exp, algo)."""
+        exp256 = expected_digest_sha256.strip() if expected_digest_sha256 else ""
+        if exp256:
+            return hashlib.sha256(), exp256, "SHA-256"
+        exp1 = expected_digest.strip() if expected_digest else ""
+        if exp1:
+            return hashlib.sha1(), exp1, "SHA-1"
+        return None, "", ""
+
+    @staticmethod
+    def _digest_matches(hasher, target_exp: str) -> tuple[bool, str]:
+        """So sánh digest của hasher với chuỗi mong đợi (Base64 hoặc Hex)."""
+        act_b64 = base64.b64encode(hasher.digest()).decode("ascii")
+        if target_exp == act_b64:
+            return True, act_b64
+        act_hex = hasher.hexdigest()
+        return target_exp.lower() == act_hex.lower(), act_b64
+
+    @staticmethod
     def _verify_file_digest(
         file_path: str,
         expected_digest: str = "",
@@ -448,26 +513,27 @@ class MSStoreAPI:
         if not os.path.isfile(file_path):
             return False
 
-        exp256 = expected_digest_sha256.strip() if expected_digest_sha256 else ""
-        exp1 = expected_digest.strip() if expected_digest else ""
-
-        if not exp256 and not exp1:
+        hasher, target_exp, _ = MSStoreAPI._select_hasher(
+            expected_digest, expected_digest_sha256
+        )
+        if hasher is None:
             return True
-
-        use_sha256 = bool(exp256)
-        hasher = hashlib.sha256() if use_sha256 else hashlib.sha1()
 
         try:
             with open(file_path, "rb") as f:
-                for chunk in iter(lambda: f.read(1024 * 64), b""):
+                while chunk := f.read(HASH_CHUNK_SIZE):
                     hasher.update(chunk)
         except OSError:
             return False
 
-        target_exp = exp256 if use_sha256 else exp1
-        act_b64 = base64.b64encode(hasher.digest()).decode("ascii")
-        act_hex = hasher.hexdigest()
-        return target_exp == act_b64 or target_exp.lower() == act_hex.lower()
+        ok, _ = MSStoreAPI._digest_matches(hasher, target_exp)
+        return ok
+
+    def _open_stream(self, url: str, headers: dict):
+        try:
+            return self.session.get(url, headers=headers, stream=True, timeout=(10, 30))
+        except requests.exceptions.RequestException as e:
+            raise IOError(f"Network error: {e}") from e
 
     def download_file(
         self,
@@ -492,14 +558,8 @@ class MSStoreAPI:
         temp_path = f"{save_path}.part"
         have = os.path.getsize(temp_path) if os.path.isfile(temp_path) else 0
 
-        headers = {}
-        if have > 0:
-            headers["Range"] = f"bytes={have}-"
-
-        try:
-            r = self.session.get(url, headers=headers, stream=True, timeout=(10, 30))
-        except requests.exceptions.RequestException as e:
-            raise IOError(f"Network error: {e}") from e
+        headers = {"Range": f"bytes={have}-"} if have > 0 else {}
+        r = self._open_stream(url, headers)
 
         # Xử lý 416 Range Not Satisfiable (file dở dang đã đủ kích thước hoặc lỗi Range)
         if r.status_code == 416:
@@ -517,7 +577,7 @@ class MSStoreAPI:
                 pass
             have = 0
             headers.pop("Range", None)
-            r = self.session.get(url, headers=headers, stream=True, timeout=(10, 30))
+            r = self._open_stream(url, headers)
 
         try:
             r.raise_for_status()
@@ -525,38 +585,35 @@ class MSStoreAPI:
             is_partial = (r.status_code == 206 and have > 0)
             if is_partial:
                 mode = "ab"
-                remaining = int(r.headers.get("content-length", 0))
+                remaining = int(r.headers.get("content-length") or 0)
                 total = have + remaining if remaining > 0 else expected_size
             else:
                 have = 0
                 mode = "wb"
-                header_total = int(r.headers.get("content-length", 0))
+                header_total = int(r.headers.get("content-length") or 0)
                 total = header_total if header_total > 0 else expected_size
 
-            use_sha256 = bool(expected_digest_sha256)
-            hasher = (
-                hashlib.sha256()
-                if use_sha256
-                else (hashlib.sha1() if expected_digest else None)
+            hasher, target_exp, algo = self._select_hasher(
+                expected_digest, expected_digest_sha256
             )
 
             # Nếu resume: đọc các byte đã có sẵn trên đĩa vào hasher
             if is_partial and hasher is not None:
                 with open(temp_path, "rb") as pf:
-                    for chunk in iter(lambda: pf.read(1024 * 64), b""):
+                    while chunk := pf.read(HASH_CHUNK_SIZE):
                         hasher.update(chunk)
 
             downloaded = have
             if on_progress:
                 on_progress(downloaded, total)
 
-            with open(temp_path, mode) as f:
-                for chunk in r.iter_content(chunk_size=1024 * 64):
+            with open(temp_path, mode, buffering=DOWNLOAD_CHUNK_SIZE) as f:
+                for chunk in r.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
                     if cancel_check and cancel_check():
                         raise DownloadCancelledError()
                     if chunk:
                         f.write(chunk)
-                        if hasher:
+                        if hasher is not None:
                             hasher.update(chunk)
                         downloaded += len(chunk)
                         if on_progress:
@@ -576,15 +633,8 @@ class MSStoreAPI:
 
         # 2. Kiểm tra toàn vẹn (ưu tiên SHA-256, tự động fallback sang SHA-1)
         if hasher is not None:
-            target_exp = (
-                expected_digest_sha256.strip()
-                if use_sha256
-                else expected_digest.strip()
-            )
-            act_b64 = base64.b64encode(hasher.digest()).decode("ascii")
-            act_hex = hasher.hexdigest()
-            algo = "SHA-256" if use_sha256 else "SHA-1"
-            if target_exp != act_b64 and target_exp.lower() != act_hex.lower():
+            ok, act_b64 = self._digest_matches(hasher, target_exp)
+            if not ok:
                 try:
                     os.remove(temp_path)
                 except OSError:
@@ -603,29 +653,17 @@ class MSStoreAPI:
     def _extract_product_id(raw: str) -> str:
         """Trích xuất Product ID 12 ký tự an toàn (tránh bắt nhầm tên miền/từ dài trong URL)."""
         raw = raw.strip()
-        if re.fullmatch(r'[A-Za-z0-9]{12}', raw):
+        if _RE_PID_EXACT.fullmatch(raw):
             return raw.upper()
 
-        m = re.search(r'/detail/([A-Za-z0-9]{12})(?:[/?#&]|$)', raw, re.IGNORECASE)
-        if m:
-            return m.group(1).upper()
-
-        m = re.search(r'productId[=/]([A-Za-z0-9]{12})(?:[/?#&]|$)', raw, re.IGNORECASE)
-        if m:
-            return m.group(1).upper()
-
-        m = re.search(r'/([A-Za-z0-9]{12})(?:[?#&]|$)', raw)
-        if m:
-            return m.group(1).upper()
-
-        # Ưu tiên mã Product ID chuẩn của Store bắt đầu bằng số 9 (12 ký tự độc lập)
-        m = re.search(r'\b(9[A-Za-z0-9]{11})\b', raw)
-        if m:
-            return m.group(1).upper()
+        for pat in (_RE_PID_DETAIL, _RE_PID_PARAM, _RE_PID_SLASH, _RE_PID_STORE9):
+            m = pat.search(raw)
+            if m:
+                return m.group(1).upper()
 
         # Nếu là URL thì bỏ phần scheme + domain trước khi quét từ 12 ký tự
-        search_target = re.sub(r'^[a-zA-Z]+://[^/]+', '', raw)
-        m = re.search(r'\b([A-Za-z0-9]{12})\b', search_target)
+        search_target = _RE_URL_ORIGIN.sub("", raw)
+        m = _RE_PID_WORD.search(search_target)
         if m:
             return m.group(1).upper()
 
@@ -649,21 +687,18 @@ def extract_package(
     if not os.path.isfile(p):
         raise StoreError("err_extract", msg=f"File not found: {p}")
 
-    if not zipfile.is_zipfile(p):
-        raise StoreError("err_extract", msg=f"Not a valid zip/package archive: {os.path.basename(p)}")
-
     if not target_dir:
         base, _ = os.path.splitext(p)
         target_dir = base
 
     target_dir = os.path.abspath(os.path.normpath(target_dir))
-    os.makedirs(target_dir, exist_ok=True)
 
     try:
         with zipfile.ZipFile(p, "r") as zf:
             infolist = zf.infolist()
             total_uncompressed = sum(m.file_size for m in infolist)
 
+            os.makedirs(target_dir, exist_ok=True)
             free_bytes = shutil.disk_usage(target_dir).free
             if free_bytes < total_uncompressed:
                 needed_mb = total_uncompressed / (1024 * 1024)
@@ -681,6 +716,8 @@ def extract_package(
                 done += member.file_size
                 if progress_callback:
                     progress_callback(done, total_uncompressed)
+    except zipfile.BadZipFile as e:
+        raise StoreError("err_extract", msg=f"Not a valid zip/package archive: {os.path.basename(p)}") from e
     except Exception as e:
         if isinstance(e, (StoreError, DownloadCancelledError)):
             raise

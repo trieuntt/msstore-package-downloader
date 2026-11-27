@@ -36,8 +36,11 @@ echo [*] Python: %PY_CMD%
 %PY_CMD% --version
 
 echo.
-echo [*] Dang kiem tra thu vien...
-%PY_CMD% -m pip install -q -r "%~dp0requirements.txt"
+%PY_CMD% -c "import requests, urllib3" >nul 2>nul
+if %errorlevel% neq 0 (
+    echo [*] Dang cai dat thu vien...
+    %PY_CMD% -m pip install -q -r "%~dp0requirements.txt"
+)
 
 REM Tao icon neu chua co
 if not exist "%~dp0assets\app.ico" (

@@ -20,6 +20,8 @@ STRINGS = {
     "searching": "Searching...",
     "info_idle_title": "No application loaded",
     "info_idle_meta": "Enter a Product ID or Microsoft Store link above, then press Search.",
+    "empty_table_idle": "Enter a Product ID or Microsoft Store URL above and click Search to list packages.",
+    "empty_table_filtered": "No packages match the '{arch}' architecture filter.",
     "info_connecting": "Searching Microsoft Store: {query}...",
     "info_init": "Initializing Microsoft FE3 SOAP session...",
     "files_ready": "{n} files ready",
@@ -91,25 +93,6 @@ def tr(key: str, **kwargs) -> str:
         return text
     try:
         return text.format(**kwargs)
-    except KeyError as e:
-        missing = e.args[0] if e.args else ""
-        if missing in ("folder", "dest", "path"):
-            val = kwargs.get("folder") or kwargs.get("dest") or kwargs.get("path")
-            if val is not None:
-                kwargs[missing] = val
-                try:
-                    return text.format(**kwargs)
-                except Exception:
-                    pass
-        if missing in ("msg", "err", "error"):
-            val = kwargs.get("msg") or kwargs.get("err") or kwargs.get("error")
-            if val is not None:
-                kwargs[missing] = val
-                try:
-                    return text.format(**kwargs)
-                except Exception:
-                    pass
-        return text
     except Exception:
         return text
 

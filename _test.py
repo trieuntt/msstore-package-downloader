@@ -6,6 +6,7 @@ Automated test suite for the Minimal Clean Tkinter MS Store Downloader.
 
 import base64
 import hashlib
+import json
 import os
 import shutil
 import time
@@ -49,14 +50,31 @@ for b in btns:
     text = b.cget("text")
     image = b.cget("image")
     assert not image, f"Button {text} has an icon!"
+w.deiconify(); w.update()
 for b in (w.btn_search, w.btn_download):
     assert b.cget("disabledforeground") == app.C_ACCENT_DISABLED_FG
     orig_text = b.cget("text")
+    b.event_generate("<Enter>"); w.update()
+    assert b.cget("bg") == app.C_ACCENT_HOVER
+    b.event_generate("<Leave>"); w.update()
+    assert b.cget("bg") == app.C_ACCENT
     w._set_accent_btn_state(b, False, "Running...")
+    b.event_generate("<Enter>"); w.update()
     assert b.cget("state") == "disabled" and b.cget("bg") == app.C_ACCENT_DISABLED_BG
     w._set_accent_btn_state(b, True, orig_text)
     assert b.cget("state") == "normal" and b.cget("bg") == app.C_ACCENT
-print(f"    {len(btns)} buttons verified: clean text-only & faded disabled style")
+for b in (w.btn_all, w.btn_none, w.btn_change_dir, w.btn_open, w.btn_clear):
+    b.event_generate("<Enter>"); w.update()
+    assert b.cget("bg") == app.C_BTN_NORMAL_HOVER
+    b.event_generate("<Leave>"); w.update()
+    assert b.cget("bg") == app.C_BTN_NORMAL_BG
+    w._set_secondary_btn_state(b, False)
+    b.event_generate("<Enter>"); w.update()
+    assert b.cget("bg") == app.C_BTN_NORMAL_BG
+    w._set_secondary_btn_state(b, True)
+w.focus_set(); w.update()
+w.withdraw()
+print(f"    {len(btns)} buttons verified: clean text-only, hover & faded disabled style")
 
 print("[3] Verifying table rendering and empty default selection...")
 pk = [
@@ -224,10 +242,17 @@ assert w.search_input_card.cget("highlightbackground") == app.C_BORDER_FOCUS
 w.root_frame.event_generate("<Button-1>"); w.update()
 assert w.focus_get() == w
 assert w.search_input_card.cget("highlightbackground") == app.C_BORDER
-# Re-clicking search card restores focus and blue border ring
+# Input hover matches dropdown hover border (C_BORDER_HOVER) when unfocused
+w.entry_query.event_generate("<Enter>"); w.update()
+assert w.search_input_card.cget("highlightbackground") == app.C_BORDER_HOVER
+w.entry_query.event_generate("<Leave>"); w.update()
+assert w.search_input_card.cget("highlightbackground") == app.C_BORDER
+# Re-clicking search card restores focus and blue border ring (hover does not override focus)
 w.search_input_card.event_generate("<Button-1>"); w.update()
+w.entry_query.event_generate("<Enter>"); w.update()
 assert w.focus_get() == w.entry_query
 assert w.search_input_card.cget("highlightbackground") == app.C_BORDER_FOCUS
+w.entry_query.event_generate("<Leave>"); w.update()
 
 # Explicit state model: opening popup sets 'pressed' (accent), selecting retains focus
 w.dropdown_menu.popup_for_combobox(w.combo_ring); w.update()
@@ -235,7 +260,7 @@ assert "pressed" in w.combo_ring.state()
 item_lbl = w.dropdown_menu._items[1][1]
 item_lbl.event_generate("<Button-1>"); item_lbl.event_generate("<ButtonRelease-1>")
 w.update()
-import time; time.sleep(0.02); w.update()
+time.sleep(0.02); w.update()
 assert not w.dropdown_menu.winfo_ismapped()
 assert "focus" in w.combo_ring.state()
 assert w.focus_get() == w.combo_ring
@@ -333,6 +358,7 @@ assert len(w.packages) == 0
 assert w.lbl_summary.cget("text") == ""
 assert w._info_state == "idle" and w._notice is None
 assert i18n.tr("info_idle_title") in w.lbl_app_name.cget("text")
+assert w._empty_label.place_info(), "Empty state label should show when table is idle"
 print("    Context menu copy, waiting queue, open file location, cancel & clear list: OK")
 
 print("[10] Verifying API retry adapters, dynamic SOAP builders, safe ProductID regex & atomic download...")
@@ -377,6 +403,8 @@ class _MockResp:
     def raise_for_status(self):
         if self.status_code >= 400:
             raise Exception(f"HTTP {self.status_code}")
+    def json(self):
+        return json.loads(self.text)
     def iter_content(self, chunk_size=65536):
         yield self._data
     def close(self):
@@ -752,6 +780,403 @@ if os.path.isdir(out_dir):
     shutil.rmtree(out_dir, ignore_errors=True)
 
 print("    Package extraction (zip inspect, disk check, progress) & context menu rules: OK")
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# [14] Verifying performance optimizations (single UI timer, cell cache, parallel search)...
+# ═══════════════════════════════════════════════════════════════════════════════
+print("[14] Verifying performance optimizations (single UI timer, cell cache, parallel search)...")
+
+# 14a. Single-timer UI poll invariant & tuple dispatch
+after_info_before = set(w.tk.call("after", "info").split()) if isinstance(w.tk.call("after", "info"), str) else set(w.tk.call("after", "info"))
+ran_args = []
+for i in range(10):
+    w._run_on_ui(lambda v: ran_args.append(v), i)
+w._process_ui_queue()
+w._process_ui_queue()
+assert ran_args == list(range(10))
+after_info_after = set(w.tk.call("after", "info").split()) if isinstance(w.tk.call("after", "info"), str) else set(w.tk.call("after", "info"))
+# No timer multiplication leak: active after-timer count stays bounded
+assert len(after_info_after) <= len(after_info_before) + 1
+assert w._ui_poll_id is not None
+
+# 14b. Status cell cache skips unchanged state and updates on change
+w._on_search_ok(
+    ProductInfo(product_id="TEST14", title="PerfApp", publisher="Pub", wu_category_id="g"),
+    [PackageFile(name="Perf_1.0_x64.msix", size=1024, download_url="http://example.com/a")],
+)
+w.update()
+w._on_row_state(0, "waiting")
+cached_waiting = w._status_cell_cache.get("0")
+assert cached_waiting is not None and cached_waiting[0] == "Waiting"
+w._sync_status_cells()
+assert w._status_cell_cache.get("0") == cached_waiting
+w._on_row_state(0, "done")
+assert w._status_cell_cache.get("0")[0] == "Done"
+w._clear_list()
+
+# 14c. Parallel DisplayCatalog + GetCookie search pipeline & 404 fast-fail
+dc_json = '{"Product":{"LocalizedProperties":[{"ProductTitle":"Calc","PublisherName":"MS"}]},"WuCategoryId":"11111111-2222-3333-4444-555555555555"}'
+cookie_xml = '<Envelope xmlns:c="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService"><Body><GetCookieResponse xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService"><GetCookieResult><EncryptedData>COOKIE_XYZ</EncryptedData></GetCookieResult></GetCookieResponse></Body></Envelope>'
+sync_xml = """<Envelope><Body><SyncUpdatesResponse><SyncUpdatesResult>
+  <NewUpdates><UpdateInfo><ID>1</ID><Xml>&lt;UpdateIdentity UpdateID="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" RevisionNumber="1"/&gt;</Xml></UpdateInfo></NewUpdates>
+  <Updates><Update><ID>1</ID><Files><File Digest="DIGEST1" FileName="guid1.msix" InstallerSpecificIdentifier="Calc_1.0_x64" Size="2048"/></Files></Update></Updates>
+</SyncUpdatesResult></SyncUpdatesResponse></Body></Envelope>"""
+url_xml = '<Envelope><Body><GetExtendedUpdateInfo2Response><GetExtendedUpdateInfo2Result><FileLocations><FileLocation><FileDigest>DIGEST1</FileDigest><Url>https://cdn.example.com/calc.msix</Url></FileLocation></FileLocations></GetExtendedUpdateInfo2Result></GetExtendedUpdateInfo2Response></Body></Envelope>'
+
+orig_get, orig_post = api.session.get, api.session.post
+try:
+    api.session.get = MagicMock(return_value=_MockResp(dc_json.encode("utf-8"), len(dc_json)))
+    def mock_post(url, data=None, headers=None, timeout=None):
+        if "GetCookie" in (data or ""):
+            return _MockResp(cookie_xml.encode("utf-8"), len(cookie_xml))
+        if "SyncUpdates" in (data or ""):
+            return _MockResp(sync_xml.encode("utf-8"), len(sync_xml))
+        return _MockResp(url_xml.encode("utf-8"), len(url_xml))
+    api.session.post = mock_post
+    statuses = []
+    p_info, p_pkgs = api.search("9WZDNCRFHVN5", on_status=lambda k, p: statuses.append(k))
+    assert p_info.title == "Calc" and p_info.wu_category_id == "11111111-2222-3333-4444-555555555555"
+    assert len(p_pkgs) == 1 and p_pkgs[0].name == "Calc_1.0_x64.msix"
+    assert p_pkgs[0].download_url == "https://cdn.example.com/calc.msix"
+    assert statuses == ["prog_lookup", "prog_found", "prog_cookie", "prog_cookie_ok", "prog_sync", "prog_sync_ok", "prog_resolve", "prog_cdn", "prog_done"]
+
+    # 404 fast-fail cancels pending cookie cleanly
+    api.session.get = MagicMock(return_value=_MockResp(b"{}", 2, status_code=404))
+    err_404 = False
+    try:
+        api.search("9NOTFOUND000")
+    except StoreError as se:
+        err_404 = (se.key == "err_app_not_found")
+    assert err_404, "Expected StoreError err_app_not_found on 404"
+finally:
+    api.session.get = orig_get
+    api.session.post = orig_post
+
+print("    Single UI timer, status cell cache & parallel search pipeline: OK")
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# [15] Verifying all utility & API functions (PackageFile, i18n, XML/URL fallbacks, extract errors)...
+# ═══════════════════════════════════════════════════════════════════════════════
+print("[15] Verifying all utility & API functions...")
+
+# 15a. PackageFile properties
+assert PackageFile(name="App.msixbundle", size=0).size_str == "N/A"
+assert PackageFile(name="App.msixbundle", size=512).size_str == "512 B"
+assert PackageFile(name="App.msix", size=2048).size_str == "2.0 KB"
+assert PackageFile(name="App.appx", size=5 * 1024 * 1024).size_str == "5.0 MB"
+assert PackageFile(name="App.msix", size=2 * 1024**3).size_str == "2.00 GB"
+assert PackageFile(name="App_1.0.MSIX").extension == "msix"
+assert PackageFile(name="NoExt").extension == ""
+
+# 15b. app helpers: get_architecture, format_size, SelectableLabel
+assert app.get_architecture("Pkg_1.0_x64__abc.msix") == "x64"
+assert app.get_architecture("Pkg_1.0_arm64__abc.msix") == "ARM64"
+assert app.get_architecture("Pkg_1.0_x86__abc.appx") == "x86"
+assert app.get_architecture("Pkg_1.0_arm__abc.appx") == "ARM"
+assert app.get_architecture("Pkg_1.0_neutral__abc.msixbundle") == "Neutral"
+assert app.get_architecture("Unknown.cab") == ""
+
+assert app.format_size(5120) == "5.0 KB"
+assert app.format_size(3 * 1024 * 1024) == "3.0 MB"
+assert app.format_size(2 * 1024**3) == "2.00 GB"
+
+# SelectableLabel short-circuit & fg updates
+w.lbl_app_meta.set_text("SameText", fg=app.C_SUMMARY)
+assert w.lbl_app_meta.cget("text") == "SameText" and w.lbl_app_meta.cget("fg") == app.C_SUMMARY
+w.lbl_app_meta.set_text("SameText", fg=app.C_NOTICE_ERROR)
+assert w.lbl_app_meta.cget("fg") == app.C_NOTICE_ERROR
+
+# 15c. i18n tr() & corrupt config resilience
+assert i18n.tr("nonexistent_key") == "nonexistent_key"
+assert i18n.tr("files_ready", n=7) == "7 files ready"
+assert i18n.tr("files_ready", wrong_kw=1) == "files_ready" or "{n}" in i18n.tr("files_ready", wrong_kw=1)
+i18n.CONFIG_PATH.write_text("{corrupt json", encoding="utf-8")
+assert i18n.load_config() == {}
+i18n.save_config({"download_dir": test_dir})
+assert i18n.load_config().get("download_dir") == test_dir
+
+# 15d. _extract_product_id URL variants
+assert api._extract_product_id("https://apps.microsoft.com/detail/9n0dx20hk701?hl=en-us") == "9N0DX20HK701"
+assert api._extract_product_id("ms-windows-store://pdp/?productId=9wzdncrfhvn5") == "9WZDNCRFHVN5"
+assert api._extract_product_id("https://www.microsoft.com/p/app/9WZDNCRFJ3TJ") == "9WZDNCRFJ3TJ"
+
+# 15e. API error paths: missing WuCategoryId, missing cookie, CDN fallback <Url> & retry
+orig_get, orig_post = api.session.get, api.session.post
+try:
+    no_wucat_json = '{"Product":{"LocalizedProperties":[{"ProductTitle":"NoCat","PublisherName":"Pub"}]}}'
+    api.session.get = MagicMock(return_value=_MockResp(no_wucat_json.encode("utf-8"), len(no_wucat_json)))
+    caught_wucat = False
+    try:
+        api.get_product_info("9WZDNCRFHVN5")
+    except StoreError as se:
+        caught_wucat = (se.key == "err_no_wucat")
+    assert caught_wucat, "Expected StoreError err_no_wucat"
+
+    api.session.post = MagicMock(return_value=_MockResp(b"<Envelope><Body/></Envelope>", 26))
+    caught_cookie = False
+    try:
+        api._get_cookie()
+    except StoreError as se:
+        caught_cookie = (se.key == "err_cookie")
+    assert caught_cookie, "Expected StoreError err_cookie"
+
+    # CDN transient 500 on attempt 0 -> fallback <Url> success on attempt 1
+    calls = [0]
+    def mock_cdn_retry(url, data=None, headers=None, timeout=None):
+        calls[0] += 1
+        if calls[0] == 1:
+            return _MockResp(b"err", 3, status_code=500)
+        xml = "<Envelope><Body><Url>https://cdn.example.com/fallback.msix</Url></Body></Envelope>"
+        return _MockResp(xml.encode("utf-8"), len(xml), status_code=200)
+    api.session.post = mock_cdn_retry
+    dmap, urls = api._get_download_locations_for_update("uid-1", "1", "Retail")
+    assert dmap == {} and urls == ["https://cdn.example.com/fallback.msix"]
+    assert calls[0] == 2
+finally:
+    api.session.get = orig_get
+    api.session.post = orig_post
+
+# 15f. extract_package missing file & cancel_check
+missing_caught = False
+try:
+    extract_package(os.path.join(w.download_dir, "does_not_exist_123.msix"))
+except StoreError:
+    missing_caught = True
+assert missing_caught
+
+cancel_zip = os.path.join(w.download_dir, "cancel_extract.msix")
+cancel_out = os.path.join(w.download_dir, "cancel_extract")
+with zipfile.ZipFile(cancel_zip, "w") as zf:
+    zf.writestr("a.txt", b"hello")
+extract_cancelled = False
+try:
+    extract_package(cancel_zip, target_dir=cancel_out, cancel_check=lambda: True)
+except app.DownloadCancelledError:
+    extract_cancelled = True
+assert extract_cancelled
+for p in (cancel_zip,):
+    if os.path.exists(p):
+        os.remove(p)
+if os.path.isdir(cancel_out):
+    shutil.rmtree(cancel_out, ignore_errors=True)
+
+# 15g. download_file handles empty Content-Length header gracefully
+empty_cl_target = os.path.join(w.download_dir, "empty_cl.bin")
+orig_get = api.session.get
+try:
+    resp_empty_cl = _MockResp(b"OK_PAYLOAD", 0)
+    resp_empty_cl.headers = {"content-length": ""}
+    api.session.get = MagicMock(return_value=resp_empty_cl)
+    api.download_file("http://example.com/empty_cl.bin", empty_cl_target, expected_size=10)
+    assert Path(empty_cl_target).read_bytes() == b"OK_PAYLOAD"
+finally:
+    api.session.get = orig_get
+    if os.path.exists(empty_cl_target):
+        os.remove(empty_cl_target)
+
+print("    All utility & API functions verified: OK")
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# [16] Verifying full app workflows (Search UI, Shift+Click, Space, Download Worker)...
+# ═══════════════════════════════════════════════════════════════════════════════
+print("[16] Verifying full app workflows (Search UI, Shift+Click, Space, Download Worker)...")
+
+# 16a. Empty search shows warning and typing clears it
+w.entry_query.delete(0, "end")
+w._start_search()
+assert w._notice is not None and w._notice[0] == "warning" and w._notice_reason == "warn_missing"
+w.entry_query.insert(0, "9WZDNCRFHVN5")
+w._on_query_key_release()
+assert w._notice is None and w._notice_reason == ""
+
+# 16b. Empty download shows warn_nosel
+w._clear_list()
+w._start_download()
+assert w._notice is not None and w._notice_reason == "warn_nosel"
+
+# 16c. Full Search worker -> Tree populated -> Shift+click range & Space toggle -> Download worker
+orig_get, orig_post = api.session.get, api.session.post
+dl_bytes = b"EndToEnd_Worker_Payload_" * 100
+dl_sha1 = base64.b64encode(hashlib.sha1(dl_bytes).digest()).decode("ascii")
+dl_sha256 = base64.b64encode(hashlib.sha256(dl_bytes).digest()).decode("ascii")
+
+dc_e2e = '{"Product":{"LocalizedProperties":[{"ProductTitle":"WinTerm","PublisherName":"Microsoft"}]},"WuCategoryId":"11111111-2222-3333-4444-555555555555"}'
+cookie_e2e = '<Envelope xmlns:c="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService"><Body><GetCookieResponse xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService"><GetCookieResult><EncryptedData>C_OK</EncryptedData></GetCookieResult></GetCookieResponse></Body></Envelope>'
+sync_e2e = f"""<Envelope><Body><SyncUpdatesResponse><SyncUpdatesResult>
+  <NewUpdates><UpdateInfo><ID>1</ID><Xml>&lt;UpdateIdentity UpdateID="11111111-1111-1111-1111-111111111111" RevisionNumber="1"/&gt;</Xml></UpdateInfo></NewUpdates>
+  <Updates><Update><ID>1</ID><Files>
+    <File Digest="{dl_sha1}" FileName="g1.msix" InstallerSpecificIdentifier="WinTerm_1.0_x64" Size="{len(dl_bytes)}"><AdditionalDigest Algorithm="SHA256">{dl_sha256}</AdditionalDigest></File>
+    <File Digest="{dl_sha1}" FileName="g2.msix" InstallerSpecificIdentifier="WinTerm_1.0_arm64" Size="{len(dl_bytes)}"><AdditionalDigest Algorithm="SHA256">{dl_sha256}</AdditionalDigest></File>
+    <File Digest="{dl_sha1}" FileName="g3.appx" InstallerSpecificIdentifier="Dep_1.0_x64" Size="{len(dl_bytes)}"><AdditionalDigest Algorithm="SHA256">{dl_sha256}</AdditionalDigest></File>
+  </Files></Update></Updates>
+</SyncUpdatesResult></SyncUpdatesResponse></Body></Envelope>"""
+url_e2e = f'<Envelope><Body><GetExtendedUpdateInfo2Response><GetExtendedUpdateInfo2Result><FileLocations><FileLocation><FileDigest>{dl_sha1}</FileDigest><Url>https://cdn.example.com/pkg.msix</Url></FileLocation></FileLocations></GetExtendedUpdateInfo2Result></GetExtendedUpdateInfo2Response></Body></Envelope>'
+
+try:
+    def mock_e2e_get(url, headers=None, stream=False, timeout=None):
+        if "displaycatalog" in url:
+            return _MockResp(dc_e2e.encode("utf-8"), len(dc_e2e))
+        return _MockResp(dl_bytes, len(dl_bytes))
+
+    def mock_e2e_post(url, data=None, headers=None, timeout=None):
+        if "GetCookie" in (data or ""):
+            return _MockResp(cookie_e2e.encode("utf-8"), len(cookie_e2e))
+        if "SyncUpdates" in (data or ""):
+            return _MockResp(sync_e2e.encode("utf-8"), len(sync_e2e))
+        return _MockResp(url_e2e.encode("utf-8"), len(url_e2e))
+
+    api.session.get = mock_e2e_get
+    api.session.post = mock_e2e_post
+
+    w._start_search()
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 5.0:
+        w._process_ui_queue()
+        w.update()
+        if not w._worker_active and w._info_state == "result":
+            break
+        time.sleep(0.02)
+
+    w.deiconify()
+    w.geometry("1100x720")
+    w.update()
+    assert not w._worker_active and len(w.packages) == 3
+    assert "WinTerm" in w.lbl_app_name.cget("text")
+
+    # Shift+Click range selection on rows 0..2
+    b0 = w.tree.bbox("0", "name")
+    b1 = w.tree.bbox("1", "name")
+    b2 = w.tree.bbox("2", "name")
+    assert b0 and b1 and b2, f"b0={b0}, b1={b1}, b2={b2}, h={w.tree.winfo_height()}"
+
+    # Row hover highlights non-selected row & status overlay, restores base even/odd tag on leave
+    w._on_row_state(1, "waiting")
+    w.tree.selection_set(())
+    w._on_tree_motion(type("Ev", (), {"x": b1[0] + 10, "y": b1[1] + b1[3] // 2})())
+    assert w._hovered_row_iid == "1" and w.tree.item("1", "tags") == ("hover",)
+    assert w._status_cells["1"].cget("bg") == app.C_TABLE_ROW_HOVER
+    # Checkbox column (#0) cursor is hand2; text column resets cursor
+    w._on_tree_motion(type("Ev", (), {"x": 15, "y": b1[1] + b1[3] // 2})())
+    assert str(w.tree.cget("cursor")) == "hand2"
+    w._on_tree_motion(type("Ev", (), {"x": b0[0] + 10, "y": b0[1] + b0[3] // 2})())
+    assert str(w.tree.cget("cursor")) == ""
+    assert w._hovered_row_iid == "0" and w.tree.item("0", "tags") == ("hover",)
+    assert w.tree.item("1", "tags") == ("odd",)
+    assert w._status_cells["1"].cget("bg") == app.C_TABLE_ROW_ALT
+    w._on_tree_leave()
+    assert w._hovered_row_iid is None and w.tree.item("0", "tags") == ("even",)
+    assert not w._empty_label.place_info(), "Empty state must hide when rows exist"
+
+    # Regression proof: filtering out a non-ready row MUST hide its overlaid status label
+    w._on_row_state(2, "done")
+    w.update()
+    assert w._status_cells["2"].place_info() and w._status_cells["2"].winfo_ismapped()
+    w.combo_arch.current(1 + app.ARCH_FILTERS.index("ARM64"))
+    w._apply_arch_filter()
+    w.update()
+    assert not w._status_cells["2"].place_info(), "Orphan status label stayed visible after arch filter!"
+    assert not w._status_cells["2"].winfo_ismapped()
+
+    # Empty state shows filtered-out message when arch matches 0 packages
+    w.combo_arch.current(1 + app.ARCH_FILTERS.index("ARM"))
+    w._apply_arch_filter()
+    w.update()
+    assert w._empty_label.place_info() and "ARM" in w._empty_label.cget("text")
+
+    # Restore filter and clear row states
+    w.combo_arch.current(0)
+    w._apply_arch_filter()
+    w._on_row_state(1, "ready")
+    w._on_row_state(2, "ready")
+    w.update()
+
+    # Tab order flows top-to-bottom, left-to-right and skips SelectableLabel
+    tab_chain = []
+    cur = w.entry_query
+    for _ in range(15):
+        tab_chain.append(cur)
+        cur = cur.tk_focusNext()
+        if cur is w.entry_query:
+            break
+    expected_chain = [
+        w.entry_query,
+        w.combo_ring,
+        w.btn_search,
+        w.btn_all,
+        w.btn_none,
+        w.combo_arch,
+        w.btn_download,
+        w.tree,
+        w.btn_change_dir,
+        w.btn_open,
+        w.btn_clear,
+    ]
+    assert tab_chain == expected_chain, f"Broken Tab order: {tab_chain}"
+
+    # Search row and toolbar share cohesive 36px control height + visible 1px focus rings on buttons
+    for ctrl in (w.search_input_card, w.combo_ring, w.btn_search, w.btn_all, w.btn_none, w.combo_arch, w.btn_download):
+        assert ctrl.winfo_height() == 36, f"Expected 36px height on {ctrl}, got {ctrl.winfo_height()}"
+        if isinstance(ctrl, app.tk.Button):
+            assert int(ctrl.cget("highlightthickness")) == 1
+            assert ctrl.cget("highlightcolor") == app.C_BORDER_FOCUS
+
+    # FlatContextMenu keyboard navigation (<Down> + <Return>) updates combobox selection
+    w.combo_ring.current(0)
+    w.dropdown_menu.popup_for_combobox(w.combo_ring)
+    w.update()
+    w.dropdown_menu.event_generate("<Down>")
+    w.dropdown_menu.event_generate("<Return>")
+    w.update(); time.sleep(0.02); w.update()
+    assert w.combo_ring.current() == 1
+    w.combo_ring.current(0)
+
+    # Long footer path truncates cleanly via exact pixel measurement instead of overflowing buttons
+    orig_dir = w.download_dir
+    w.download_dir = r"C:\Users\Developer\Documents\VeryLongNestedDirectory\SubfolderOne\SubfolderTwo\SubfolderThree\ExtraDeepDirectory\LevelFive\MSStorePackages"
+    w._refresh_save_dir_label()
+    w.update()
+    assert "..." in w.lbl_save_dir.cget("text")
+    assert w.btn_clear.winfo_x() + w.btn_clear.winfo_width() <= w.footer.winfo_width() + 1
+    w.download_dir = orig_dir
+    w._refresh_save_dir_label()
+
+    w._on_tree_left_click(type("Ev", (), {"x": 15, "y": b0[1] + b0[3] // 2, "state": 0})())
+    w._on_tree_left_click(type("Ev", (), {"x": 15, "y": b2[1] + b2[3] // 2, "state": 0x0001})())
+    assert w.checked_rows == {0, 1, 2}
+    w.withdraw()
+
+    # Space toggles focused row (2) off, header toggle clears all, then select row 0 for download
+    w._on_tree_space_toggle()
+    assert w.checked_rows == {0, 1}
+    w._toggle_all_checked()
+    assert w.checked_rows == {0, 1, 2}
+    w._toggle_all_checked()
+    assert w.checked_rows == set()
+    w._set_row_checked(0, True)
+
+    # Run full Download worker end-to-end
+    os.makedirs(w.download_dir, exist_ok=True)
+    w._start_download()
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 5.0:
+        w._process_ui_queue()
+        w.update()
+        if not w._worker_active and not w._downloading:
+            break
+        time.sleep(0.02)
+
+    assert not w._worker_active and not w._downloading
+    assert w.row_states[0] == ("done",)
+    assert w._notice is not None and w._notice[0] == "success"
+    saved_file = w._get_package_save_path(0)
+    assert os.path.isfile(saved_file) and Path(saved_file).read_bytes() == dl_bytes
+    os.remove(saved_file)
+finally:
+    api.session.get = orig_get
+    api.session.post = orig_post
+    w._clear_list()
+
+print("    Full app workflows (Search UI, Shift+Click, Space, Download Worker): OK")
 
 w.destroy()
 print("\n=== ALL OK: All automated test suites passed successfully! ===")
