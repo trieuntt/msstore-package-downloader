@@ -4,17 +4,17 @@
 
 # Microsoft Store Package Downloader
 
-**Lightweight, fast, and modern Windows desktop application (~10MB) for directly downloading official Microsoft Store packages (`.msix`, `.appx`, `.msixbundle`, `.appxbundle`) via official Microsoft FE3 SOAP APIs without third-party intermediaries.**
+**Ultra-lightweight, standalone native C++17 / Win32 desktop application for directly downloading official Microsoft Store packages (`.msix`, `.appx`, `.msixbundle`, `.appxbundle`) via Microsoft FE3 SOAP APIs — zero third-party proxies, zero runtime dependencies.**
 
-[![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
+[![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg)](https://isocpp.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6.svg)](https://www.microsoft.com/windows)
-[![UI](https://img.shields.io/badge/GUI-Native%20Tkinter-informational.svg)](https://docs.python.org/3/library/tkinter.html)
+[![UI](https://img.shields.io/badge/GUI-Native%20Win32%20API-informational.svg)](https://learn.microsoft.com/en-us/windows/win32/controls/common-controls-intro)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Zero 3rd-Party APIs](https://img.shields.io/badge/API-Direct%20Microsoft%20FE3-success.svg)](#architecture)
 
-<br/>
+<br>
 
-<img src="assets/preview.png" alt="Microsoft Store Package Downloader Screenshot" width="900">
+<img src="assets/preview.png" alt="Microsoft Store Package Downloader Preview" width="840">
 
 </div>
 
@@ -22,87 +22,79 @@
 
 ## Key Features
 
-- **Direct Microsoft FE3 SOAP Connection:** Connects straight to Microsoft's official Windows Update / Delivery Optimization servers (`fe3.delivery.mp.microsoft.com`). No dependency on RG-AdGuard, web scrapers, or third-party proxies.
-- **HTTP Range Resume Download (`Range: bytes={have}-`):** Interrupted or cancelled downloads automatically preserve partial files (`.part`). Resuming downloads starts seamlessly from the exact byte you left off instead of redownloading from scratch.
-- **Dual SHA-256 & SHA-1 Integrity Verification:** Extracts both modern SHA-256 (`<AdditionalDigest>`) and legacy SHA-1 (`<Digest>`) cryptographic hashes. Automatically verifies downloads against corrupted files or network drops.
-- **One-Click Package Extraction ("Extract package files"):** Right-click any completed `.msix`, `.appx`, `.msixbundle`, or `.appxbundle` package to unpack its manifest and assets into a dedicated folder with real-time percentage progress and automatic File Explorer navigation.
-- **Architecture & Ring Filtering:** Easily filter packages by CPU architecture (`x64`, `x86`, `ARM64`, `ARM`, `Neutral`) and select your desired release channel (`Retail`, `Release Preview`, `Insider Slow`, `Insider Fast`).
-- **Batch Selection & Live Summary:** Multi-select packages with crisp checkbox controls, dynamic total download size calculation, and waiting/downloading/done queue states.
-- **Ultra-Lightweight & Clean Native UI:** Pure Python standard library with Tkinter, calibrated WCAG AAA contrast, zero flickers, High-DPI Windows display scaling, and a standalone executable size under 11MB.
+- **Pure Native C++17 & Classic Win32 UI:** Built exclusively on native Windows OS APIs (`WinHTTP`, `BCrypt` CNG, `ComCtl32`, `Shell32`, `RpcRt4`). Standalone portable single-file `.exe` (~700 KB) with low RAM footprint (~3 MB private / ~12 MB working set) and **0% idle CPU** (event-driven `PostMessageW`, no polling timers).
+- **Direct Microsoft FE3 SOAP Connection:** Connects directly to Microsoft's official DisplayCatalog and Windows Update / FE3 servers (`fe3.delivery.mp.microsoft.com`) with parallel DisplayCatalog + GetCookie lookup and up to 8-thread parallel CDN URL resolution.
+- **HTTP Range Resume Download (`Range: bytes={have}-`):** Interrupted or cancelled downloads preserve partial `.part` files automatically and resume seamlessly from the exact byte offset, including automatic expired CDN URL refresh (HTTP 401/403/404/410).
+- **Dual SHA-256 & SHA-1 Integrity Verification:** Hardware-accelerated streaming hash verification via Windows CNG (`bcrypt.dll`), preferring SHA-256 (`<AdditionalDigest>`) with automatic SHA-1 fallback (Base64 and Hex) before atomic file replacement.
+- **Built-in Package Extractor ("Extract package files"):** Zero-dependency C++ ZIP/ZIP64 + RFC 1951 Inflate extractor with CRC-32 verification, zip-slip protection, disk space check, live percentage progress, and Explorer launch.
+- **Session Persistence & Reconciliation:** Atomically saves and restores your query, ring, architecture filter, package list, checkboxes, and download states in `%USERPROFILE%\.msstore_downloader.json`, reconciling interrupted `.part` downloads on startup.
+- **Classic High-DPI Native Interface:** Per-Monitor V2 DPI aware, crisp native ListView with checkboxes & header Select-All toggle, Shift+Click range selection, Ctrl+A, Space toggle, color-coded status column, and native context menu.
 
 ---
 
 ## Quick Start
 
-### 1. Run from Source
+### Download Pre-built Binary
 
-Make sure you have [Python 3.10+](https://www.python.org/) installed:
+Download the standalone portable `MSStoreDownloader.exe` (~715 KB, zero external DLLs or installation required) from [GitHub Releases](https://github.com/trieuntt/msstore-package-downloader/releases/latest) and run it directly on Windows 10/11 (x64).
 
-```bash
-# Clone the repository
-git clone https://github.com/ngo-trieu/msstore-package-downloader.git
-cd msstore-package-downloader
+### Build from Source
 
-# Install minimal network dependencies (requests, urllib3)
-pip install -r requirements.txt
+Requires **CMake 3.20+** and **Visual Studio 2022 Build Tools (MSVC)** (or **MinGW-w64 GCC**):
 
-# Launch the app
-python app.py
+```bat
+build.bat
 ```
 
-Or simply double-click **`run.bat`** on Windows!
+This compiles the optimized Release executable to `dist\MSStoreDownloader.exe` and runs the automated C++ unit test suite (`msstore_tests.exe`).
 
-### 2. Build Standalone Portable EXE
+To launch directly (auto-builds if missing):
 
-To compile the entire app into a single standalone `.exe` without needing Python installed on the target machine:
-
-```bash
-build_exe.bat
+```bat
+run.bat
 ```
-
-The resulting binary will be saved in `dist/MSStoreDownloader.exe` (~10MB, powered by Nuitka).
 
 ---
 
 ## How to Use
 
-1. **Search:** Enter any Microsoft Store URL (e.g. `https://apps.microsoft.com/detail/9N0DX20HK701`) or a 12-character Product ID (e.g. `9N0DX20HK701` for Windows Terminal) and click **Search**.
-2. **Select:** Filter packages by architecture if desired, then check the packages you want to download.
-3. **Download:** Click **Download selected**. You can track download progress, percentage, and speed directly in the interface.
+1. **Search:** Enter any Microsoft Store URL (e.g. `https://apps.microsoft.com/detail/9N0DX20HK701`) or 12-character Product ID (e.g. `9N0DX20HK701` for Windows Terminal), choose a Ring, and click **Search** (or press **Enter**).
+2. **Select:** Filter by CPU architecture (`x64`, `x86`, `ARM64`, `ARM`, `Neutral`), then check the packages you want (supports header checkbox, Shift+Click range, Space, Ctrl+A, and Ctrl+D).
+3. **Download:** Click **Download selected** to stream packages with live progress, Range resume, and SHA-256/SHA-1 verification.
 4. **Context Menu:** Right-click any row to:
-   - **Download this package** / **Cancel active download**
+   - **Download selected / Download this package / Cancel download**
    - **Copy download link** or **Copy package name**
    - **Open file location** (highlights the file in Windows Explorer)
-   - **Extract package files** (unpacks `.msix`/`.appx` files into a subfolder)
+   - **Extract package files** (unpacks `.msix`/`.appx`/`.msixbundle`/`.appxbundle` into a subfolder)
 
 ---
 
 ## Architecture
 
-The downloader communicates directly with Microsoft's official Client Web Service:
-
 ```mermaid
 sequenceDiagram
     autonumber
     actor User
-    participant App as Downloader Client
+    participant App as Native Win32 App (C++17)
     participant DC as Microsoft DisplayCatalog
     participant FE3 as Microsoft FE3 SOAP Service
     participant CDN as Microsoft Delivery CDN
 
     User->>App: Input Product ID / Store URL
-    App->>DC: GET /products/{product_id}
+    par Parallel Lookup
+        App->>DC: GET /v7.0/products/{product_id} (WinHTTP)
+        App->>FE3: POST GetCookie SOAP (WinHTTP)
+    end
     DC-->>App: Product Title, Publisher, WuCategoryId
-    App->>FE3: POST GetCookie SOAP
     FE3-->>App: Session Token (EncryptedData)
     App->>FE3: POST SyncUpdates SOAP (WuCategoryId)
-    FE3-->>App: Catalog Package List & SHA-256/SHA-1 Hashes
-    App->>FE3: POST GetExtendedUpdateInfo2 SOAP
+    FE3-->>App: Package Metadata & SHA-256 / SHA-1 Digests
+    App->>FE3: Parallel POST GetExtendedUpdateInfo2 (8 threads)
     FE3-->>App: Official CDN Download URLs
     User->>App: Click Download Selected
-    App->>CDN: GET Package Stream (HTTP Range if .part exists)
-    CDN-->>App: HTTP 206 Partial / 200 OK Content
-    App->>App: Verify SHA-256 / SHA-1 Hash & Atomic Rename
+    App->>CDN: GET Stream (HTTP Range if .part exists)
+    CDN-->>App: HTTP 206 Partial / 200 OK Stream
+    App->>App: CNG SHA-256 / SHA-1 Verify & Atomic Replace
     App-->>User: Download Complete!
 ```
 
@@ -111,21 +103,33 @@ sequenceDiagram
 ## Project Structure
 
 ```text
+├── CMakeLists.txt              # CMake build (MSVC /MT static & MinGW-w64)
 ├── assets/
-│   ├── app.ico             # Windows multi-resolution taskbar icon (256x256 to 16x16)
-│   ├── app.png             # Crisp high-res 256x256 logo
-│   └── preview.png         # Modern application screenshot preview
-├── app.py                  # High-contrast Native Tkinter GUI & thread-safe queues
-├── ms_store_api.py         # Direct Microsoft FE3 SOAP client & package extractor
-├── soap_templates.py       # MS-WUSP dynamic SOAP envelope builders
-├── i18n.py                 # English string resources & persistent configuration
-├── make_icon.py            # High-resolution vector icon generator
-├── make_preview.py         # README screenshot generator
-├── _test.py                # 13 comprehensive automated test suites (100% pass)
-├── run.bat                 # Convenient 1-click launcher
-├── build_exe.bat           # Standalone single-file EXE compiler (Nuitka)
-├── push_to_github.bat      # 1-click GitHub push script
-└── requirements.txt        # Minimal dependencies (requests, urllib3)
+│   ├── app.ico                 # Multi-resolution Windows icon (embedded)
+│   ├── app.png                 # Logo image
+│   └── preview.png             # Application screenshot preview
+├── resources/
+│   ├── app.rc                  # Win32 icon, version info & manifest
+│   ├── app.manifest            # Common Controls v6 + PerMonitorV2 DPI
+│   └── resource.h              # Win32 control & command IDs
+├── src/
+│   ├── main.cpp                # WinMain entry point & dialog message loop
+│   ├── main_window.hpp/.cpp    # Classic native Win32 GUI & ListView UI
+│   ├── ms_store_api.hpp/.cpp   # Direct FE3 SOAP client & Range downloader
+│   ├── http_client.hpp/.cpp    # Native WinHTTP client (retry, stream, abort)
+│   ├── soap_templates.hpp/.cpp # MS-WUSP dynamic SOAP XML builders
+│   ├── crypto.hpp/.cpp         # Windows CNG (BCrypt) SHA-256 / SHA-1 hasher
+│   ├── zip_extractor.hpp/.cpp  # Pure C++ ZIP64 + RFC 1951 Inflate extractor
+│   ├── config.hpp/.cpp         # Atomic JSON config & session persistence
+│   ├── json.hpp/.cpp           # Lightweight zero-dep JSON parser/serializer
+│   ├── utils.hpp/.cpp          # UTF-8/16, formatting, arch, UUID, filesystem
+│   ├── strings.hpp             # English UI string resources
+│   └── types.hpp               # Core data structures & exceptions
+├── tests/
+│   └── test_suite.cpp          # Automated C++ unit test suite
+├── build.bat                   # 1-click Release build + test runner
+├── run.bat                     # 1-click launcher
+└── push_to_github.bat          # GitHub push helper
 ```
 
 ---

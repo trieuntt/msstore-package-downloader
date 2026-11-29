@@ -1,13 +1,16 @@
-# Python bytecode
-__pycache__/
-*.py[cod]
-*$py.class
-
-# Distribution & Build
-dist/
+# Build outputs & CMake artifacts
 build/
-*.egg-info/
-.eggs/
+out/
+dist/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.res
+*.tlog
 
 # Downloaded packages & temporary files
 *.msix
@@ -23,6 +26,7 @@ build/
 .msstore_test_cfg.json
 
 # IDE & OS
+.vs/
 .vscode/
 .idea/
 Thumbs.db

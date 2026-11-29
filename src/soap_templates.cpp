@@ -1,20 +1,12 @@
-"""
-soap_templates.py
-─────────────────
-SOAP XML envelope templates cho giao thức MS-WUSP (Windows Update Services Protocol).
-Đây là giao thức mà Windows Update Agent sử dụng để giao tiếp với Microsoft.
+#include "soap_templates.hpp"
+#include "utils.hpp"
 
-Luồng:  GetCookie ──▶ SyncUpdates ──▶ GetExtendedUpdateInfo2
-"""
+namespace msstore {
 
-import uuid
-from datetime import datetime, timedelta, timezone
+namespace {
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# Bước 1: Lấy Session Cookie từ FE3
-# ═══════════════════════════════════════════════════════════════════════════════
-GET_COOKIE_SOAP = """\
-<Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+constexpr const char* kGetCookieSoap =
+R"(<Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
           xmlns:xsd="http://www.w3.org/2001/XMLSchema"
           xmlns="http://www.w3.org/2003/05/soap-envelope">
   <Header>
@@ -50,18 +42,10 @@ GET_COOKIE_SOAP = """\
       <protocolVersion>1.40</protocolVersion>
     </GetCookie>
   </Body>
-</Envelope>"""
+</Envelope>)";
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# Bước 2: Đồng bộ danh sách cập nhật (SyncUpdates)
-# Placeholder:
-#   {0} = EncryptedData (cookie)
-#   {1} = WuCategoryId
-#   {2} = Release type XML (vd: <User /> cho anonymous)
-#   {3} = FlightRing
-# ═══════════════════════════════════════════════════════════════════════════════
-SYNC_UPDATES_SOAP = """\
-<s:Envelope
+constexpr const char* kSyncUpdatesSoap =
+R"(<s:Envelope
     xmlns:a="http://www.w3.org/2005/08/addressing"
     xmlns:s="http://www.w3.org/2003/05/soap-envelope">
     <s:Header>
@@ -156,18 +140,10 @@ SYNC_UPDATES_SOAP = """\
             </parameters>
         </SyncUpdates>
     </s:Body>
-</s:Envelope>"""
+</s:Envelope>)";
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# Bước 3: Lấy URL tải trực tiếp (GetExtendedUpdateInfo2)
-# Placeholder:
-#   {0} = UpdateID (GUID)
-#   {1} = RevisionNumber
-#   {2} = Release type XML
-#   {3} = FlightRing
-# ═══════════════════════════════════════════════════════════════════════════════
-GET_FILE_URL_SOAP = """\
-<s:Envelope
+constexpr const char* kGetFileUrlSoap =
+R"(<s:Envelope
     xmlns:a="http://www.w3.org/2005/08/addressing"
     xmlns:s="http://www.w3.org/2003/05/soap-envelope">
     <s:Header>
@@ -206,68 +182,115 @@ GET_FILE_URL_SOAP = """\
             <deviceAttributes>BranchReadinessLevel=CB;CurrentBranch=rs_prerelease;OEMModel=Virtual Machine;FlightRing={3};AttrDataVer=21;SystemManufacturer=Microsoft Corporation;InstallLanguage=en-US;OSUILocale=en-US;InstallationType=Client;FlightingBranchName=external;FirmwareVersion=Hyper-V UEFI Release v2.5;SystemProductName=Virtual Machine;OSSkuId=48;FlightContent=Branch;App=WU;OEMName_Uncleaned=Microsoft Corporation;AppVer=10.0.22621.1;OSArchitecture=AMD64;SystemSKU=None;UpdateManagementGroup=2;IsFlightingEnabled=1;IsDeviceRetailDemo=0;TelemetryLevel=3;OSVersion=10.0.22621.1;DeviceFamily=Windows.Desktop;</deviceAttributes>
         </GetExtendedUpdateInfo2>
     </s:Body>
-</s:Envelope>"""
+</s:Envelope>)";
 
-# Mapping Ring UI → FlightRing parameter
-RING_MAP = {
-    "Retail":          "Retail",
-    "Release Preview": "RP",
-    "Insider Slow":    "WIS",
-    "Insider Fast":    "WIF",
+std::string xml_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+            case '&':  out += "&amp;"; break;
+            case '<':  out += "&lt;"; break;
+            case '>':  out += "&gt;"; break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            default:   out.push_back(c); break;
+        }
+    }
+    return out;
 }
 
-# Release type cho anonymous (không đăng nhập MSA)
-RELEASE_TYPE_RETAIL = "<User />"
+// Single-pass placeholder renderer so substituted values cannot trigger subsequent replacements
+std::string render_template(std::string_view tmpl,
+                            const std::initializer_list<std::pair<std::string_view, std::string_view>>& vars) {
+    std::string out;
+    out.reserve(tmpl.size() + 512);
+    size_t i = 0;
+    while (i < tmpl.size()) {
+        if (tmpl[i] == '{') {
+            auto close = tmpl.find('}', i + 1);
+            if (close != std::string_view::npos && close - i <= 20) {
+                std::string_view token = tmpl.substr(i, close - i + 1);
+                bool matched = false;
+                for (const auto& [k, v] : vars) {
+                    if (token == k) {
+                        out.append(v);
+                        i = close + 1;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) continue;
+            }
+        }
+        out.push_back(tmpl[i]);
+        ++i;
+    }
+    return out;
+}
 
+} // namespace
 
-def _utc_envelope_vars() -> tuple[str, str, str, str]:
-    """Sinh bộ biến (msg_id, created, expires, cookie_expires) động theo giờ UTC thực."""
-    now = datetime.now(timezone.utc)
-    created = now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-    expires = (now + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-    cookie_expires = (now + timedelta(days=3650)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return str(uuid.uuid4()), created, expires, cookie_expires
+std::string ring_to_flight_ring(std::string_view ring) {
+    if (ring == "Release Preview") return "RP";
+    if (ring == "Insider Slow")    return "WIS";
+    if (ring == "Insider Fast")    return "WIF";
+    return "Retail";
+}
 
+std::string build_get_cookie_soap() {
+    std::string msg_id = generate_uuid_v4();
+    std::string created = format_utc_iso8601_ms(0);
+    std::string expires = format_utc_iso8601_ms(600);
+    return render_template(kGetCookieSoap, {
+        {"{msg_id}", msg_id},
+        {"{created}", created},
+        {"{expires}", expires},
+    });
+}
 
-def build_get_cookie_soap() -> str:
-    """Tạo SOAP envelope cho GetCookie với MessageID và Timestamp động."""
-    msg_id, created, expires, _ = _utc_envelope_vars()
-    return (
-        GET_COOKIE_SOAP.replace("{msg_id}", msg_id)
-        .replace("{created}", created)
-        .replace("{expires}", expires)
-    )
+std::string build_sync_updates_soap(std::string_view cookie,
+                                    std::string_view wu_cat_id,
+                                    std::string_view release_type,
+                                    std::string_view flight_ring) {
+    std::string msg_id = generate_uuid_v4();
+    std::string created = format_utc_iso8601_ms(0);
+    std::string expires = format_utc_iso8601_ms(600);
+    std::string cookie_expires = format_utc_iso8601_sec(3650LL * 86400LL);
+    std::string esc_cookie = xml_escape(cookie);
+    std::string esc_wu = xml_escape(wu_cat_id);
+    std::string esc_ring = xml_escape(flight_ring);
+    return render_template(kSyncUpdatesSoap, {
+        {"{msg_id}", msg_id},
+        {"{created}", created},
+        {"{expires}", expires},
+        {"{cookie_expires}", cookie_expires},
+        {"{0}", esc_cookie},
+        {"{1}", esc_wu},
+        {"{2}", release_type},
+        {"{3}", esc_ring},
+    });
+}
 
+std::string build_get_file_url_soap(std::string_view update_id,
+                                    std::string_view revision,
+                                    std::string_view release_type,
+                                    std::string_view flight_ring) {
+    std::string msg_id = generate_uuid_v4();
+    std::string created = format_utc_iso8601_ms(0);
+    std::string expires = format_utc_iso8601_ms(600);
+    std::string esc_uid = xml_escape(update_id);
+    std::string esc_rev = xml_escape(revision);
+    std::string esc_ring = xml_escape(flight_ring);
+    return render_template(kGetFileUrlSoap, {
+        {"{msg_id}", msg_id},
+        {"{created}", created},
+        {"{expires}", expires},
+        {"{0}", esc_uid},
+        {"{1}", esc_rev},
+        {"{2}", release_type},
+        {"{3}", esc_ring},
+    });
+}
 
-def build_sync_updates_soap(
-    cookie: str, wu_cat_id: str, release_type: str, flight_ring: str
-) -> str:
-    """Tạo SOAP envelope cho SyncUpdates với MessageID và Timestamp động."""
-    msg_id, created, expires, cookie_expires = _utc_envelope_vars()
-    return (
-        SYNC_UPDATES_SOAP.replace("{msg_id}", msg_id)
-        .replace("{created}", created)
-        .replace("{expires}", expires)
-        .replace("{cookie_expires}", cookie_expires)
-        .replace("{0}", cookie)
-        .replace("{1}", wu_cat_id)
-        .replace("{2}", release_type)
-        .replace("{3}", flight_ring)
-    )
-
-
-def build_get_file_url_soap(
-    update_id: str, revision: str, release_type: str, flight_ring: str
-) -> str:
-    """Tạo SOAP envelope cho GetExtendedUpdateInfo2 với MessageID và Timestamp động."""
-    msg_id, created, expires, _ = _utc_envelope_vars()
-    return (
-        GET_FILE_URL_SOAP.replace("{msg_id}", msg_id)
-        .replace("{created}", created)
-        .replace("{expires}", expires)
-        .replace("{0}", update_id)
-        .replace("{1}", revision)
-        .replace("{2}", release_type)
-        .replace("{3}", flight_ring)
-    )
-
+} // namespace msstore

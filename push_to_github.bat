@@ -5,7 +5,7 @@ cd /d "%~dp0"
 
 echo ========================================================
 echo   Dang day ma nguon len GitHub:
-echo   https://github.com/ngo-trieu/msstore-package-downloader
+echo   https://github.com/trieuntt/msstore-package-downloader
 echo ========================================================
 echo.
 
