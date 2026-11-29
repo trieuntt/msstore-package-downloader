@@ -1,0 +1,9 @@
+# GitHub Linguist language classification
+*.cpp linguist-language=C++
+*.hpp linguist-language=C++
+*.h linguist-language=C++
+
+# Exclude helper batch scripts and Win32 resource/manifest metadata from language stats
+*.bat linguist-detectable=false
+*.rc linguist-detectable=false
+*.manifest linguist-detectable=false
